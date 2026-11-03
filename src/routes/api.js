@@ -1,0 +1,557 @@
+// REST API 라우트 (로그인 필요)
+const express = require('express');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const multer = require('multer');
+const { db, UPLOAD_DIR, normalizeDomain, normalizeEmail, splitEmails, blockedSets, isBlocked } = require('../db');
+const { INDUSTRIES, PLATFORMS, CATEGORY_TREE } = require('../categories');
+const { parseWorkbook, toWorkbookBuffer } = require('../services/excel');
+const { fetchSheetCsv } = require('../services/sheets');
+const mailer = require('../services/mailer');
+const collectors = require('../services/collectors');
+
+const router = express.Router();
+const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
+const docUpload = multer({
+  storage: multer.diskStorage({
+    destination: UPLOAD_DIR,
+    filename: (req, file, cb) => cb(null, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${path.extname(file.originalname).toLowerCase()}`),
+  }),
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ok = /\.(pdf|pptx?|docx?|xlsx?|png|jpe?g|zip)$/i.test(file.originalname);
+    cb(ok ? null : new Error('pdf, ppt, pptx, doc, docx, xlsx, 이미지 파일만 업로드할 수 있습니다.'), ok);
+  },
+});
+
+// multer 한글 파일명 보정 (latin1 -> utf8)
+function fixName(name) {
+  try { const fixed = Buffer.from(name, 'latin1').toString('utf8'); return /[�]/.test(fixed) ? name : fixed; } catch { return name; }
+}
+
+const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+// ---------- 메타 ----------
+router.get('/meta', (req, res) => {
+  res.json({ industries: INDUSTRIES, platforms: PLATFORMS, categoryTree: CATEGORY_TREE, smtp: mailer.smtpStatus(), user: req.session.user });
+});
+
+// ---------- 대시보드 ----------
+router.get('/dashboard', (req, res) => {
+  const { from, to } = req.query;
+  const where = [];
+  const params = [];
+  if (from) { where.push('s.created_at >= ?'); params.push(from + ' 00:00:00'); }
+  if (to) { where.push('s.created_at <= ?'); params.push(to + ' 23:59:59'); }
+  const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const byIndustry = db.prepare(`
+    SELECT COALESCE(NULLIF(s.industry,''),'미분류') AS industry,
+      SUM(CASE WHEN s.status='sent' THEN 1 ELSE 0 END) AS sent,
+      SUM(CASE WHEN s.status='failed' THEN 1 ELSE 0 END) AS failed,
+      SUM(CASE WHEN s.status='skipped' THEN 1 ELSE 0 END) AS skipped,
+      SUM(CASE WHEN s.status='sent' AND s.reply_status='회신' THEN 1 ELSE 0 END) AS replied,
+      SUM(CASE WHEN s.status='sent' AND s.reply_status='관심' THEN 1 ELSE 0 END) AS interested,
+      SUM(CASE WHEN s.status='sent' AND s.reply_status='미팅' THEN 1 ELSE 0 END) AS meeting,
+      SUM(CASE WHEN s.status='sent' AND s.reply_status='거절' THEN 1 ELSE 0 END) AS rejected,
+      SUM(CASE WHEN s.status='sent' AND s.reply_status='미응답' THEN 1 ELSE 0 END) AS noreply
+    FROM sends s ${w}
+    GROUP BY industry ORDER BY sent DESC`).all(...params);
+  const totals = byIndustry.reduce((a, r) => {
+    for (const k of ['sent', 'failed', 'skipped', 'replied', 'interested', 'meeting', 'rejected', 'noreply']) a[k] = (a[k] || 0) + (r[k] || 0);
+    return a;
+  }, {});
+  const byKind = db.prepare(`SELECT c.kind, COUNT(*) AS campaigns, SUM(c.sent) AS sent, SUM(c.failed) AS failed, SUM(c.skipped) AS skipped FROM campaigns c GROUP BY c.kind`).all();
+  const recent = db.prepare(`SELECT * FROM campaigns ORDER BY id DESC LIMIT 8`).all();
+  const counts = {
+    companies: db.prepare('SELECT COUNT(*) AS n FROM companies').get().n,
+    companiesWithEmail: db.prepare("SELECT COUNT(*) AS n FROM companies WHERE email <> ''").get().n,
+    blocked: db.prepare('SELECT COUNT(*) AS n FROM blocked').get().n,
+    advertisers: db.prepare('SELECT COUNT(*) AS n FROM advertisers').get().n,
+    references: db.prepare("SELECT COUNT(*) AS n FROM documents WHERE kind='reference'").get().n,
+    newsletters: db.prepare("SELECT COUNT(*) AS n FROM documents WHERE kind='newsletter'").get().n,
+    newInquiries: db.prepare("SELECT COUNT(*) AS n FROM inquiries WHERE status='신규'").get().n,
+  };
+  const daily = db.prepare(`SELECT substr(created_at,1,10) AS day, SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent,
+    SUM(CASE WHEN status='sent' AND reply_status IN ('회신','관심','미팅') THEN 1 ELSE 0 END) AS replied
+    FROM sends WHERE created_at >= date('now','-29 days') GROUP BY day ORDER BY day`).all();
+  const companiesByIndustry = db.prepare(`SELECT COALESCE(NULLIF(industry,''),'미분류') AS industry, COUNT(*) AS n, SUM(CASE WHEN email<>'' THEN 1 ELSE 0 END) AS withEmail FROM companies GROUP BY industry ORDER BY n DESC`).all();
+  res.json({ byIndustry, totals, byKind, recent, counts, daily, companiesByIndustry });
+});
+
+// ---------- 업체 DB (companies) ----------
+router.get('/companies', (req, res) => {
+  const { q = '', industry = '', platform = '', source = '', hasEmail = '', page = 1, size = 50 } = req.query;
+  const where = [];
+  const params = [];
+  if (q) { where.push('(name LIKE ? OR email LIKE ? OR website LIKE ? OR note LIKE ?)'); params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`); }
+  if (industry) { where.push('industry = ?'); params.push(industry); }
+  if (platform) { where.push('platform = ?'); params.push(platform); }
+  if (source) { where.push('source = ?'); params.push(source); }
+  if (hasEmail === '1') where.push("email <> ''");
+  const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM companies ${w}`).get(...params).n;
+  const limit = Math.min(500, Number(size) || 50);
+  const offset = (Math.max(1, Number(page)) - 1) * limit;
+  const rows = db.prepare(`SELECT * FROM companies ${w} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  res.json({ total, rows, page: Number(page), size: limit });
+});
+
+router.post('/companies', (req, res) => {
+  const b = req.body || {};
+  if (!b.name) return res.status(400).json({ error: '업체명은 필수입니다.' });
+  const r = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, email, phone, note, platform, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')`)
+    .run(b.name.trim(), b.website || '', normalizeDomain(b.website), b.industry || '', b.category_mid || '', b.category_sub || '', normalizeEmail(b.email), b.phone || '', b.note || '', b.platform || '');
+  res.json({ id: Number(r.lastInsertRowid) });
+});
+
+router.put('/companies/:id', (req, res) => {
+  const b = req.body || {};
+  db.prepare(`UPDATE companies SET name=?, website=?, domain=?, industry=?, category_mid=?, category_sub=?, email=?, phone=?, note=?, platform=? WHERE id=?`)
+    .run(b.name || '', b.website || '', normalizeDomain(b.website), b.industry || '', b.category_mid || '', b.category_sub || '', normalizeEmail(b.email), b.phone || '', b.note || '', b.platform || '', req.params.id);
+  res.json({ ok: true });
+});
+
+router.delete('/companies/:id', (req, res) => {
+  db.prepare('DELETE FROM companies WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+router.post('/companies/bulk-delete', (req, res) => {
+  const ids = (req.body.ids || []).map(Number).filter(Boolean);
+  const del = db.prepare('DELETE FROM companies WHERE id = ?');
+  for (const id of ids) del.run(id);
+  res.json({ ok: true, deleted: ids.length });
+});
+
+// 엑셀 업로드 -> 업체 등록 (업종 지정 가능, 파일의 업종 컬럼이 있으면 우선)
+router.post('/companies/import', memUpload.single('file'), wrap(async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '파일을 첨부해 주세요.' });
+  const rows = parseWorkbook(req.file.buffer, { allSheets: req.body.allSheets === '1' });
+  const defIndustry = req.body.industry || '';
+  const defMid = req.body.category_mid || '';
+  const defSub = req.body.category_sub || '';
+  const platform = req.body.platform || '';
+  const useSheetAsIndustry = req.body.sheetAsIndustry === '1';
+  const exists = db.prepare("SELECT id FROM companies WHERE (email <> '' AND email = ?) OR (lower(replace(name,' ','')) = ? AND domain = ?)");
+  const insert = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, email, phone, note, platform, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'excel')`);
+  let added = 0, dup = 0;
+  const run = db.prepare('BEGIN'); run.run();
+  try {
+    for (const r of rows) {
+      const emails = splitEmails(r.email);
+      const email = emails[0] || '';
+      const industry = r.industry || (useSheetAsIndustry && INDUSTRIES.includes(r.sheet) ? r.sheet : defIndustry);
+      const domain = normalizeDomain(r.website);
+      const key = (r.name || '').replace(/\s+/g, '').toLowerCase();
+      if (exists.get(email, key, domain)) { dup++; continue; }
+      const note = [r.note, emails.length > 1 ? `추가 이메일: ${emails.slice(1).join(', ')}` : ''].filter(Boolean).join(' / ');
+      insert.run(r.name || email || domain, r.website || '', domain, industry, r.category_mid || defMid, r.category_sub || defSub, email, r.phone || '', note, r.platform || platform);
+      added++;
+    }
+    db.prepare('COMMIT').run();
+  } catch (e) { db.prepare('ROLLBACK').run(); throw e; }
+  res.json({ parsed: rows.length, added, duplicated: dup });
+}));
+
+router.get('/companies/export', (req, res) => {
+  const { industry = '' } = req.query;
+  const rows = db.prepare(`SELECT name AS 업체명, website AS 웹사이트, industry AS 업종, category_mid AS 중분류, category_sub AS 소분류, email AS 이메일, phone AS 전화번호, note AS 특이사항, platform AS 플랫폼, source AS 출처, created_at AS 등록일 FROM companies ${industry ? 'WHERE industry = ?' : ''} ORDER BY id DESC`).all(...(industry ? [industry] : []));
+  const buf = toWorkbookBuffer(rows, '업체DB');
+  res.setHeader('Content-Disposition', `attachment; filename="companies_${industry || 'all'}.xlsx"`);
+  res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(buf);
+});
+
+// 템플릿 다운로드
+router.get('/templates/companies', (req, res) => {
+  const buf = toWorkbookBuffer([{ 업체명: '예시업체', 웹사이트: 'https://example.com', 업종: '뷰티', 중분류: '스킨케어', 소분류: '토너/스킨', 이메일: 'contact@example.com', 전화번호: '02-000-0000', 특이사항: '담당자 김OO' }], '업체DB');
+  res.setHeader('Content-Disposition', 'attachment; filename="template_companies.xlsx"');
+  res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(buf);
+});
+
+// ---------- DB 수집 작업 ----------
+router.get('/collect/jobs', (req, res) => {
+  res.json(db.prepare('SELECT * FROM collect_jobs ORDER BY id DESC LIMIT 50').all());
+});
+router.post('/collect/jobs', (req, res) => {
+  const b = req.body || {};
+  const platforms = Array.isArray(b.platforms) ? b.platforms : [b.platform].filter(Boolean);
+  if (!platforms.length) return res.status(400).json({ error: '플랫폼을 선택해 주세요.' });
+  const ids = [];
+  for (const p of platforms) {
+    const r = db.prepare('INSERT INTO collect_jobs(platform, industry, category_mid, category_sub, keyword) VALUES (?, ?, ?, ?, ?)')
+      .run(p, b.industry || '', b.category_mid || '', b.category_sub || '', b.keyword || '');
+    ids.push(Number(r.lastInsertRowid));
+  }
+  (async () => { for (const id of ids) await collectors.runJob(id); })();
+  res.json({ ids });
+});
+router.delete('/collect/jobs/:id', (req, res) => {
+  db.prepare('DELETE FROM collect_jobs WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ---------- 레퍼런스 / 뉴스레터 문서 ----------
+router.get('/documents', (req, res) => {
+  const { kind = '', industry = '' } = req.query;
+  const where = [], params = [];
+  if (kind) { where.push('kind = ?'); params.push(kind); }
+  if (industry) { where.push('industry = ?'); params.push(industry); }
+  const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  res.json(db.prepare(`SELECT * FROM documents ${w} ORDER BY id DESC`).all(...params));
+});
+router.post('/documents', (req, res, next) => {
+  docUpload.single('file')(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+    if (!req.file) return res.status(400).json({ error: '파일을 첨부해 주세요.' });
+    const b = req.body || {};
+    const kind = b.kind === 'newsletter' ? 'newsletter' : 'reference';
+    const original = fixName(req.file.originalname);
+    const r = db.prepare('INSERT INTO documents(kind, industry, title, description, filename, stored, mime, size) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(kind, b.industry || '그외', b.title || original.replace(/\.[^.]+$/, ''), b.description || '', original, req.file.filename, req.file.mimetype, req.file.size);
+    res.json({ id: Number(r.lastInsertRowid) });
+  });
+});
+router.put('/documents/:id', (req, res) => {
+  const b = req.body || {};
+  db.prepare('UPDATE documents SET industry=?, title=?, description=? WHERE id=?').run(b.industry || '그외', b.title || '', b.description || '', req.params.id);
+  res.json({ ok: true });
+});
+router.delete('/documents/:id', (req, res) => {
+  const d = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
+  if (d) {
+    try { fs.unlinkSync(path.join(UPLOAD_DIR, d.stored)); } catch { /* ignore */ }
+    db.prepare('DELETE FROM documents WHERE id = ?').run(d.id);
+  }
+  res.json({ ok: true });
+});
+router.get('/documents/:id/download', (req, res) => {
+  const d = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
+  if (!d) return res.status(404).send('not found');
+  res.download(path.join(UPLOAD_DIR, d.stored), d.filename);
+});
+
+// ---------- 메일 발송 ----------
+router.get('/mail/smtp', (req, res) => res.json(mailer.smtpStatus()));
+router.post('/mail/smtp/verify', wrap(async (req, res) => {
+  await mailer.verifySmtp();
+  res.json({ ok: true });
+}));
+
+// 수신 대상 미리보기: 업종/직접입력/기광고주 조합 -> 제외 적용 결과
+function buildRecipients(b) {
+  const list = [];
+  if (b.target === 'industry' || b.target === 'both' || b.includeCompanies) {
+    const where = ["email <> ''"], params = [];
+    if (b.industry) { where.push('industry = ?'); params.push(b.industry); }
+    if (b.platform) { where.push('platform = ?'); params.push(b.platform); }
+    for (const c of db.prepare(`SELECT id, name, website, email, industry FROM companies WHERE ${where.join(' AND ')}`).all(...params)) {
+      list.push({ company_id: c.id, name: c.name, website: c.website, email: c.email, industry: c.industry });
+    }
+  }
+  if (b.target === 'advertisers' || b.target === 'both' || b.includeAdvertisers) {
+    for (const a of db.prepare("SELECT id, name, website, email, industry FROM advertisers WHERE email <> ''").all()) {
+      list.push({ name: a.name, website: a.website, email: a.email, industry: a.industry || b.industry || '' });
+    }
+  }
+  if (Array.isArray(b.companyIds) && b.companyIds.length) {
+    const q = db.prepare('SELECT id, name, website, email, industry FROM companies WHERE id = ?');
+    for (const id of b.companyIds) { const c = q.get(id); if (c && c.email) list.push({ company_id: c.id, name: c.name, website: c.website, email: c.email, industry: c.industry }); }
+  }
+  if (b.manual) {
+    for (const line of String(b.manual).split(/[\n,;]+/)) {
+      const t = line.trim();
+      if (!t) continue;
+      // "업체명 <email>" 또는 "업체명,email" 또는 "email" 형태
+      const m = t.match(/^(.*?)[\s<]*([a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,})>?$/i);
+      if (m) list.push({ name: m[1].replace(/[<>\t,]/g, '').trim(), email: m[2], industry: b.industry || '' });
+    }
+  }
+  return list;
+}
+
+router.post('/mail/preview', (req, res) => {
+  const b = req.body || {};
+  const list = buildRecipients(b);
+  const sets = blockedSets();
+  const seen = new Set();
+  const advNames = new Set(), advEmails = new Set(), advDomains = new Set();
+  if (b.excludeAdvertisers) {
+    for (const a of db.prepare('SELECT name, website, email FROM advertisers').all()) {
+      if (a.name) advNames.add(a.name.replace(/\s+/g, '').toLowerCase());
+      const d = normalizeDomain(a.website); if (d) advDomains.add(d);
+      for (const e of splitEmails(a.email)) advEmails.add(e);
+    }
+  }
+  let ok = 0, excluded = 0, dup = 0, invalid = 0;
+  const sample = [];
+  const excludedSample = [];
+  for (const r of list) {
+    const email = normalizeEmail(r.email);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { invalid++; continue; }
+    if (seen.has(email)) { dup++; continue; }
+    seen.add(email);
+    let reason = isBlocked(sets, { name: r.name, website: r.website, email });
+    if (!reason && b.excludeAdvertisers) {
+      const n = (r.name || '').replace(/\s+/g, '').toLowerCase(); const ed = email.split('@')[1];
+      if ((n && advNames.has(n)) || advEmails.has(email) || (ed && advDomains.has(ed))) reason = '기광고주';
+    }
+    if (reason) { excluded++; if (excludedSample.length < 30) excludedSample.push({ ...r, email, reason }); }
+    else { ok++; if (sample.length < 30) sample.push({ ...r, email }); }
+  }
+  res.json({ total: list.length, ok, excluded, duplicated: dup, invalid, sample, excludedSample });
+});
+
+router.post('/mail/send', wrap(async (req, res) => {
+  const b = req.body || {};
+  if (!b.subject) return res.status(400).json({ error: '메일 제목을 입력해 주세요.' });
+  let document = null;
+  if (b.documentId) {
+    document = db.prepare('SELECT * FROM documents WHERE id = ?').get(b.documentId);
+    if (!document) return res.status(400).json({ error: '선택한 레퍼런스/뉴스레터를 찾을 수 없습니다.' });
+  }
+  const recipients = buildRecipients(b);
+  if (!recipients.length) return res.status(400).json({ error: '수신 대상이 없습니다.' });
+  const kind = b.kind === 'newsletter' ? 'newsletter' : 'reference';
+  const result = mailer.createCampaign({
+    kind, industry: b.industry || (document ? document.industry : ''), document,
+    senderName: b.senderName, senderEmail: b.senderEmail, subject: b.subject, body: b.body,
+    recipients, excludeAdvertisers: !!b.excludeAdvertisers,
+  });
+  if (result.total === 0) return res.status(400).json({ error: '제외 처리 후 발송 가능한 대상이 없습니다.', ...result });
+  mailer.runCampaign(result.id);
+  res.json(result);
+}));
+
+router.post('/mail/test', wrap(async (req, res) => {
+  const b = req.body || {};
+  if (!b.to) return res.status(400).json({ error: '테스트 수신 주소를 입력해 주세요.' });
+  const document = b.documentId ? db.prepare('SELECT * FROM documents WHERE id = ?').get(b.documentId) : null;
+  await mailer.sendTestMail({ to: b.to, subject: b.subject || '(제목 없음)', body: b.body || '', document, senderName: b.senderName });
+  res.json({ ok: true });
+}));
+
+router.get('/mail/campaigns', (req, res) => {
+  const { kind = '' } = req.query;
+  res.json(db.prepare(`SELECT * FROM campaigns ${kind ? 'WHERE kind = ?' : ''} ORDER BY id DESC LIMIT 200`).all(...(kind ? [kind] : [])));
+});
+router.get('/mail/campaigns/:id', (req, res) => {
+  const c = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(req.params.id);
+  if (!c) return res.status(404).json({ error: 'not found' });
+  const sends = db.prepare('SELECT * FROM sends WHERE campaign_id = ? ORDER BY id').all(c.id);
+  res.json({ campaign: c, sends });
+});
+router.post('/mail/campaigns/:id/retry', (req, res) => {
+  db.prepare("UPDATE sends SET status='queued', error='' WHERE campaign_id = ? AND status='failed'").run(req.params.id);
+  db.prepare("UPDATE campaigns SET failed = 0, status = 'queued' WHERE id = ?").run(req.params.id);
+  mailer.runCampaign(Number(req.params.id));
+  res.json({ ok: true });
+});
+router.delete('/mail/campaigns/:id', (req, res) => {
+  db.prepare('DELETE FROM campaigns WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+// 발송 건별 회신 상태 업데이트
+router.put('/mail/sends/:id', (req, res) => {
+  const b = req.body || {};
+  const allowed = ['미응답', '회신', '거절', '관심', '미팅'];
+  if (!allowed.includes(b.reply_status)) return res.status(400).json({ error: '상태값 오류' });
+  db.prepare("UPDATE sends SET reply_status = ?, reply_memo = ?, replied_at = CASE WHEN ? = '미응답' THEN NULL ELSE datetime('now','localtime') END WHERE id = ?")
+    .run(b.reply_status, b.reply_memo || '', b.reply_status, req.params.id);
+  res.json({ ok: true });
+});
+router.post('/mail/sends/bulk-status', (req, res) => {
+  const b = req.body || {};
+  const ids = (b.ids || []).map(Number).filter(Boolean);
+  const upd = db.prepare("UPDATE sends SET reply_status = ?, replied_at = CASE WHEN ? = '미응답' THEN NULL ELSE datetime('now','localtime') END WHERE id = ?");
+  for (const id of ids) upd.run(b.reply_status, b.reply_status, id);
+  res.json({ ok: true, updated: ids.length });
+});
+router.get('/mail/campaigns/:id/export', (req, res) => {
+  const rows = db.prepare('SELECT company_name AS 업체명, email AS 이메일, industry AS 업종, status AS 발송상태, error AS 비고, reply_status AS 회신상태, reply_memo AS 회신메모, sent_at AS 발송시각 FROM sends WHERE campaign_id = ? ORDER BY id').all(req.params.id);
+  const buf = toWorkbookBuffer(rows, '발송내역');
+  res.setHeader('Content-Disposition', `attachment; filename="campaign_${req.params.id}.xlsx"`);
+  res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(buf);
+});
+
+// ---------- 관리: 영업정지(blocked) ----------
+router.get('/blocked', (req, res) => {
+  const { q = '', page = 1, size = 100 } = req.query;
+  const w = q ? 'WHERE name LIKE ? OR website LIKE ? OR email LIKE ?' : '';
+  const params = q ? [`%${q}%`, `%${q}%`, `%${q}%`] : [];
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM blocked ${w}`).get(...params).n;
+  const limit = Math.min(500, Number(size) || 100);
+  const rows = db.prepare(`SELECT * FROM blocked ${w} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, limit, (Math.max(1, Number(page)) - 1) * limit);
+  res.json({ total, rows });
+});
+router.post('/blocked', (req, res) => {
+  const b = req.body || {};
+  if (!b.name && !b.email && !b.website) return res.status(400).json({ error: '업체명, 이메일, 웹사이트 중 하나는 입력해 주세요.' });
+  const r = db.prepare('INSERT INTO blocked(name, website, email, phone, reason, registered_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(b.name || b.email || b.website, b.website || '', b.email || '', b.phone || '', b.reason || '', b.registered_at || new Date().toISOString().slice(0, 10));
+  res.json({ id: Number(r.lastInsertRowid) });
+});
+router.delete('/blocked/:id', (req, res) => { db.prepare('DELETE FROM blocked WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
+router.post('/blocked/bulk-delete', (req, res) => {
+  const del = db.prepare('DELETE FROM blocked WHERE id = ?');
+  for (const id of (req.body.ids || [])) del.run(Number(id));
+  res.json({ ok: true });
+});
+router.post('/blocked/import', memUpload.single('file'), wrap(async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '파일을 첨부해 주세요.' });
+  const rows = parseWorkbook(req.file.buffer);
+  const added = importBlockedRows(rows.map(r => ({ name: r.name, website: r.website, email: r.email, phone: r.phone, reason: r.reason || r.note })));
+  res.json({ parsed: rows.length, added });
+}));
+function importBlockedRows(items) {
+  const exists = db.prepare("SELECT id FROM blocked WHERE lower(replace(name,' ','')) = ?");
+  const insert = db.prepare('INSERT INTO blocked(name, website, email, phone, reason, registered_at) VALUES (?, ?, ?, ?, ?, ?)');
+  let added = 0;
+  db.prepare('BEGIN').run();
+  try {
+    for (const it of items) {
+      const name = (it.name || '').trim(); if (!name) continue;
+      if (exists.get(name.replace(/\s+/g, '').toLowerCase())) continue;
+      insert.run(name, it.website || '', it.email || '', it.phone || '', it.reason || '', it.registered_at || '');
+      added++;
+    }
+    db.prepare('COMMIT').run();
+  } catch (e) { db.prepare('ROLLBACK').run(); throw e; }
+  return added;
+}
+router.post('/blocked/sync-sheet', wrap(async (req, res) => {
+  const url = req.body.url || process.env.BLOCKED_SHEET_CSV;
+  const rows = await fetchSheetCsv(url);
+  // 헤더: 업체명 | 사이트주소(연락처 혼합) | 등록일
+  const items = [];
+  for (let i = 0; i < rows.length; i++) {
+    const [name, info = '', date = ''] = rows[i];
+    if (!name || /업체명/.test(name)) continue;
+    const emails = splitEmails(info);
+    const urls = (info.replace(/[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/gi, ' ').match(/(?:https?:\/\/)?(?:www\.)?[a-z0-9\-]+(?:\.[a-z0-9\-]+)+(?:\/[^\s,]*)?/gi) || []);
+    const phones = (info.match(/(?:0\d{1,2}|1\d{3})[\s\-]?\d{3,4}[\s\-]?\d{4}/g) || []);
+    items.push({ name, website: urls.join(' '), email: emails.join(' '), phone: phones.join(' '), registered_at: date });
+  }
+  const added = importBlockedRows(items);
+  res.json({ fetched: items.length, added });
+}));
+
+// ---------- 관리: 기광고주(advertisers) ----------
+router.get('/advertisers', (req, res) => {
+  const { q = '' } = req.query;
+  const w = q ? 'WHERE name LIKE ? OR website LIKE ? OR email LIKE ?' : '';
+  const params = q ? [`%${q}%`, `%${q}%`, `%${q}%`] : [];
+  res.json(db.prepare(`SELECT * FROM advertisers ${w} ORDER BY name`).all(...params));
+});
+router.post('/advertisers', (req, res) => {
+  const b = req.body || {};
+  if (!b.name) return res.status(400).json({ error: '업체명은 필수입니다.' });
+  const r = db.prepare('INSERT INTO advertisers(name, website, email, industry, note) VALUES (?, ?, ?, ?, ?)').run(b.name, b.website || '', normalizeEmail(b.email), b.industry || '', b.note || '');
+  res.json({ id: Number(r.lastInsertRowid) });
+});
+router.put('/advertisers/:id', (req, res) => {
+  const b = req.body || {};
+  db.prepare('UPDATE advertisers SET name=?, website=?, email=?, industry=?, note=? WHERE id=?').run(b.name || '', b.website || '', normalizeEmail(b.email), b.industry || '', b.note || '', req.params.id);
+  res.json({ ok: true });
+});
+router.delete('/advertisers/:id', (req, res) => { db.prepare('DELETE FROM advertisers WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
+function importAdvertiserRows(items) {
+  const exists = db.prepare("SELECT id FROM advertisers WHERE lower(replace(name,' ','')) = ?");
+  const insert = db.prepare('INSERT INTO advertisers(name, website, email, industry, note) VALUES (?, ?, ?, ?, ?)');
+  let added = 0;
+  db.prepare('BEGIN').run();
+  try {
+    for (const it of items) {
+      const name = (it.name || '').trim(); if (!name) continue;
+      if (exists.get(name.replace(/\s+/g, '').toLowerCase())) continue;
+      insert.run(name, (it.website || '').trim(), normalizeEmail(it.email), it.industry || '', it.note || '');
+      added++;
+    }
+    db.prepare('COMMIT').run();
+  } catch (e) { db.prepare('ROLLBACK').run(); throw e; }
+  return added;
+}
+router.post('/advertisers/import', memUpload.single('file'), wrap(async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '파일을 첨부해 주세요.' });
+  const rows = parseWorkbook(req.file.buffer);
+  const added = importAdvertiserRows(rows);
+  res.json({ parsed: rows.length, added });
+}));
+router.post('/advertisers/sync-sheet', wrap(async (req, res) => {
+  const url = req.body.url || process.env.ADVERTISER_SHEET_CSV;
+  const rows = await fetchSheetCsv(url);
+  const items = [];
+  for (const r of rows) {
+    // 시트 구조: (빈칸) | 업체명 | 웹사이트 주소 | (이메일)
+    const cells = r.map(c => String(c || '').trim());
+    const nonEmpty = cells.filter(Boolean);
+    if (!nonEmpty.length) continue;
+    const name = cells[1] || cells[0];
+    if (!name || /업체명/.test(name)) continue;
+    const website = cells.find((c, i) => i > 0 && /\.[a-z]{2,}/i.test(c) && !c.includes('@') && c !== name) || '';
+    const email = splitEmails(cells.join(' '))[0] || '';
+    items.push({ name, website, email });
+  }
+  const added = importAdvertiserRows(items);
+  res.json({ fetched: items.length, added });
+}));
+
+// ---------- 관리: 고객 문의/진단 신청 ----------
+router.get('/inquiries', (req, res) => {
+  const { status = '', q = '' } = req.query;
+  const where = [], params = [];
+  if (status) { where.push('status = ?'); params.push(status); }
+  if (q) { where.push('(company LIKE ? OR name LIKE ? OR email LIKE ? OR message LIKE ?)'); params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`); }
+  const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const rows = db.prepare(`SELECT * FROM inquiries ${w} ORDER BY CASE status WHEN '신규' THEN 0 WHEN '처리중' THEN 1 ELSE 2 END, id DESC LIMIT 500`).all(...params);
+  const newCount = db.prepare("SELECT COUNT(*) AS n FROM inquiries WHERE status = '신규'").get().n;
+  const latestId = db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM inquiries').get().id;
+  res.json({ rows, newCount, latestId });
+});
+router.post('/inquiries', (req, res) => {
+  const b = req.body || {};
+  if (!b.company && !b.name && !b.email) return res.status(400).json({ error: '업체명/담당자/이메일 중 하나는 입력해 주세요.' });
+  const r = db.prepare('INSERT INTO inquiries(type, company, name, email, phone, industry, message, source, status, assignee, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(b.type || '문의', b.company || '', b.name || '', normalizeEmail(b.email), b.phone || '', b.industry || '', b.message || '', 'manual', b.status || '신규', b.assignee || '', b.memo || '');
+  res.json({ id: Number(r.lastInsertRowid) });
+});
+router.put('/inquiries/:id', (req, res) => {
+  const b = req.body || {};
+  const cur = db.prepare('SELECT * FROM inquiries WHERE id = ?').get(req.params.id);
+  if (!cur) return res.status(404).json({ error: 'not found' });
+  db.prepare("UPDATE inquiries SET type=?, company=?, name=?, email=?, phone=?, industry=?, message=?, status=?, assignee=?, memo=?, updated_at=datetime('now','localtime') WHERE id=?")
+    .run(b.type ?? cur.type, b.company ?? cur.company, b.name ?? cur.name, b.email !== undefined ? normalizeEmail(b.email) : cur.email, b.phone ?? cur.phone, b.industry ?? cur.industry, b.message ?? cur.message, b.status ?? cur.status, b.assignee ?? cur.assignee, b.memo ?? cur.memo, cur.id);
+  res.json({ ok: true });
+});
+router.delete('/inquiries/:id', (req, res) => { db.prepare('DELETE FROM inquiries WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
+
+// ---------- 백업 / 복원 ----------
+router.get('/backup', (req, res) => {
+  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs'];
+  const out = { exported_at: new Date().toISOString(), tables: {} };
+  for (const t of tables) out.tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
+  res.setHeader('Content-Disposition', `attachment; filename="weplatform_backup_${new Date().toISOString().slice(0, 10)}.json"`);
+  res.json(out);
+});
+router.post('/restore', memUpload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '백업 파일을 첨부해 주세요.' });
+  const data = JSON.parse(req.file.buffer.toString('utf8'));
+  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs'];
+  let restored = 0;
+  db.prepare('BEGIN').run();
+  try {
+    for (const t of tables) {
+      const rows = (data.tables && data.tables[t]) || [];
+      if (!rows.length) continue;
+      const cols = Object.keys(rows[0]);
+      const stmt = db.prepare(`INSERT OR REPLACE INTO ${t}(${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`);
+      for (const r of rows) { stmt.run(...cols.map(c => r[c])); restored++; }
+    }
+    db.prepare('COMMIT').run();
+  } catch (e) { db.prepare('ROLLBACK').run(); return res.status(400).json({ error: '복원 실패: ' + e.message }); }
+  res.json({ restored });
+});
+
+module.exports = router;

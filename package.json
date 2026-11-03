@@ -1,0 +1,23 @@
+{
+  "name": "weplatform-sales-automation",
+  "version": "1.0.0",
+  "description": "위플랫폼 사내 영업 자동화 - 광고주 DB 수집 및 메일 발송 자동화",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "seed": "node scripts/seed.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "cookie-session": "^2.1.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.1",
+    "nodemailer": "^6.9.16",
+    "xlsx": "^0.18.5"
+  }
+}

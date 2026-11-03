@@ -1,0 +1,702 @@
+/* 위플랫폼 영업 자동화 - 프론트엔드 SPA */
+(() => {
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmt = (n) => Number(n || 0).toLocaleString('ko-KR');
+  const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : 0);
+  const dt = (s) => (s ? String(s).slice(0, 16) : '-');
+
+  let META = { industries: [], platforms: [], categoryTree: {}, smtp: {} };
+
+  // ---------- API ----------
+  async function api(path, opts = {}) {
+    const o = { method: opts.method || 'GET', headers: {} };
+    if (opts.body instanceof FormData) o.body = opts.body;
+    else if (opts.body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(opts.body); }
+    const res = await fetch('/api' + path, o);
+    if (res.status === 401) { location.href = '/login.html'; throw new Error('로그인 필요'); }
+    const ct = res.headers.get('content-type') || '';
+    const data = ct.includes('json') ? await res.json() : await res.text();
+    if (!res.ok) throw new Error((data && data.error) || `요청 실패 (${res.status})`);
+    return data;
+  }
+
+  // ---------- UI helpers ----------
+  function toast(msg, type = '') {
+    const el = document.createElement('div');
+    el.className = 'toast ' + type; el.textContent = msg;
+    $('#toastRoot').appendChild(el);
+    setTimeout(() => el.remove(), 3500);
+  }
+  function modal(html, { wide = false } = {}) {
+    const root = $('#modalRoot');
+    root.innerHTML = `<div class="modal-bg"><div class="modal ${wide ? 'wide' : ''}">${html}</div></div>`;
+    const close = () => { root.innerHTML = ''; };
+    root.querySelector('.modal-bg').addEventListener('click', (e) => { if (e.target.classList.contains('modal-bg')) close(); });
+    $$('[data-close]', root).forEach(b => b.addEventListener('click', close));
+    return { root, close, el: root.querySelector('.modal') };
+  }
+  const confirmBox = (msg) => new Promise((resolve) => {
+    const m = modal(`<div class="modal-head"><h3>확인</h3></div><p>${esc(msg)}</p><div class="modal-foot"><button class="btn" data-close>취소</button><button class="btn btn-primary" id="cfOk">확인</button></div>`);
+    $('#cfOk', m.el).onclick = () => { m.close(); resolve(true); };
+    m.root.querySelector('.modal-bg').addEventListener('click', () => resolve(false), { once: true });
+    $$('[data-close]', m.root).forEach(b => b.addEventListener('click', () => resolve(false)));
+  });
+  const opts = (arr, sel = '', blank = '선택') => `<option value="">${blank}</option>` + arr.map(v => `<option value="${esc(v)}" ${v === sel ? 'selected' : ''}>${esc(v)}</option>`).join('');
+  const industryOpts = (sel = '', blank = '업종 선택') => opts(META.industries, sel, blank);
+  const tag = (txt, cls = '') => `<span class="tag ${cls}">${esc(txt)}</span>`;
+  const statusTag = (s) => ({ sent: tag('발송완료', 'ok'), failed: tag('실패', 'bad'), skipped: tag('제외', 'warn'), queued: tag('대기', 'info'), sending: tag('발송중', 'info'), done: tag('완료', 'ok'), error: tag('오류', 'bad'), running: tag('수집중', 'info') }[s] || tag(s));
+  const replyTag = (s) => ({ '회신': tag('회신', 'ok'), '관심': tag('관심', 'info'), '미팅': tag('미팅', 'dark'), '거절': tag('거절', 'bad'), '미응답': tag('미응답') }[s] || tag(s));
+  const kindName = (k) => (k === 'newsletter' ? '뉴스레터' : '레퍼런스');
+  const platformName = (k) => (META.platforms.find(p => p.key === k) || {}).name || k || '-';
+
+  // 카테고리 대/중/소 연동 셀렉트
+  function categorySelects(container, { industry = '', mid = '', sub = '' } = {}) {
+    const tree = META.categoryTree;
+    container.innerHTML = `
+      <label class="field"><span>대분류 (업종)</span><select name="industry">${opts(Object.keys(tree), industry, '대분류 선택')}</select></label>
+      <label class="field"><span>중분류</span><select name="category_mid"><option value="">중분류 선택</option></select></label>
+      <label class="field"><span>소분류</span><select name="category_sub"><option value="">소분류 선택</option></select></label>`;
+    const sI = $('[name=industry]', container), sM = $('[name=category_mid]', container), sS = $('[name=category_sub]', container);
+    const fillMid = () => { sM.innerHTML = opts(Object.keys(tree[sI.value] || {}), mid, '중분류 선택'); fillSub(); };
+    const fillSub = () => { sS.innerHTML = opts((tree[sI.value] || {})[sM.value] || [], sub, '소분류 선택'); };
+    sI.addEventListener('change', () => { mid = ''; sub = ''; fillMid(); });
+    sM.addEventListener('change', () => { sub = ''; fillSub(); });
+    fillMid();
+  }
+
+  function fileDrop(el, onFile, accept = '.xlsx,.xls,.csv') {
+    el.innerHTML = `<input type="file" accept="${accept}"><div class="dz-text">${el.dataset.text || '파일을 끌어다 놓거나 클릭하여 선택'}</div><div class="small dz-name"></div>`;
+    const input = $('input', el);
+    el.addEventListener('click', () => input.click());
+    input.addEventListener('change', () => { if (input.files[0]) { $('.dz-name', el).textContent = input.files[0].name; onFile(input.files[0]); } });
+    ['dragenter', 'dragover'].forEach(ev => el.addEventListener(ev, e => { e.preventDefault(); el.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach(ev => el.addEventListener(ev, e => { e.preventDefault(); el.classList.remove('over'); }));
+    el.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; if (f) { $('.dz-name', el).textContent = f.name; onFile(f); } });
+  }
+
+  // ---------- 라우팅 ----------
+  const routes = {};
+  let pollTimer = null;
+  function navigate() {
+    const hash = location.hash.replace(/^#\/?/, '') || 'dashboard';
+    const [page, sub] = hash.split('/');
+    $$('.nav-item').forEach(a => a.classList.toggle('active', a.dataset.route === page));
+    $('.nav-group').classList.toggle('open', page === 'manage');
+    $$('.nav-sub a').forEach(a => a.classList.toggle('active', page === 'manage' && a.dataset.sub === (sub || 'blocked')));
+    $('#sidebar').classList.remove('open');
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    const fn = routes[page] || routes.dashboard;
+    $('#topbarRight').innerHTML = '';
+    $('#content').innerHTML = '<div class="loading">불러오는 중…</div>';
+    Promise.resolve(fn(sub)).catch(e => { $('#content').innerHTML = `<div class="card"><div class="error-text">${esc(e.message)}</div></div>`; });
+  }
+
+  // =====================================================================
+  // 1. 대시보드
+  // =====================================================================
+  routes.dashboard = async () => {
+    $('#pageTitle').textContent = '대시보드';
+    const render = async (from = '', to = '') => {
+      const d = await api(`/dashboard?from=${from}&to=${to}`);
+      const t = d.totals;
+      const replyAll = (t.replied || 0) + (t.interested || 0) + (t.meeting || 0);
+      const maxSent = Math.max(1, ...d.byIndustry.map(r => r.sent));
+      const maxDaily = Math.max(1, ...d.daily.map(r => r.sent));
+      $('#content').innerHTML = `
+        <div class="inline mb">
+          <input type="date" class="input" style="width:160px" id="dFrom" value="${from}"> ~ <input type="date" class="input" style="width:160px" id="dTo" value="${to}">
+          <button class="btn btn-sm" id="dApply">조회</button><button class="btn btn-sm" id="dReset">전체</button>
+        </div>
+        <div class="grid grid-6 mb">
+          <div class="kpi accent"><div class="label">총 발송</div><div class="value">${fmt(t.sent)}</div><div class="hint">실패 ${fmt(t.failed)} · 제외 ${fmt(t.skipped)}</div></div>
+          <div class="kpi"><div class="label">회신</div><div class="value">${fmt(t.replied)}</div><div class="hint">회신율 ${pct(t.replied, t.sent)}%</div></div>
+          <div class="kpi"><div class="label">관심 / 미팅</div><div class="value">${fmt(t.interested)} / ${fmt(t.meeting)}</div><div class="hint">긍정 응답률 ${pct(replyAll, t.sent)}%</div></div>
+          <div class="kpi"><div class="label">거절</div><div class="value">${fmt(t.rejected)}</div><div class="hint">거절률 ${pct(t.rejected, t.sent)}%</div></div>
+          <div class="kpi"><div class="label">미응답</div><div class="value">${fmt(t.noreply)}</div><div class="hint">${pct(t.noreply, t.sent)}%</div></div>
+          <div class="kpi"><div class="label">신규 문의</div><div class="value" style="color:${d.counts.newInquiries ? 'var(--bad)' : 'inherit'}">${fmt(d.counts.newInquiries)}</div><div class="hint"><a href="#/manage/inquiries">고객 관리 바로가기</a></div></div>
+        </div>
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-head"><div><h2>업종별 성과 분석</h2><div class="sub">발송 · 회신 · 거절 · 미응답</div></div>
+              <div class="legend"><span><i class="c-reply"></i>회신</span><span><i class="c-interest"></i>관심</span><span><i class="c-meeting"></i>미팅</span><span><i class="c-reject"></i>거절</span><span><i class="c-none"></i>미응답</span></div></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>업종</th><th class="num">발송</th><th class="num">회신</th><th class="num">거절</th><th class="num">미응답</th><th class="num">회신율</th><th style="width:28%">분포</th></tr></thead>
+              <tbody>${d.byIndustry.length ? d.byIndustry.map(r => {
+                const s = r.sent || 1;
+                return `<tr><td><b>${esc(r.industry)}</b></td><td class="num">${fmt(r.sent)}</td><td class="num">${fmt(r.replied + r.interested + r.meeting)}</td><td class="num">${fmt(r.rejected)}</td><td class="num">${fmt(r.noreply)}</td><td class="num">${pct(r.replied + r.interested + r.meeting, r.sent)}%</td>
+                <td><div class="stack"><i class="c-reply" style="width:${r.replied / s * 100}%"></i><i class="c-interest" style="width:${r.interested / s * 100}%"></i><i class="c-meeting" style="width:${r.meeting / s * 100}%"></i><i class="c-reject" style="width:${r.rejected / s * 100}%"></i><i class="c-none" style="width:${r.noreply / s * 100}%"></i></div></td></tr>`;
+              }).join('') : '<tr><td colspan="7" class="empty">아직 발송 데이터가 없습니다. 메일 발송 후 성과가 집계됩니다.</td></tr>'}</tbody></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>최근 30일 발송 추이</h2><div class="sub">일별 발송(막대) · 긍정 응답(점)</div></div></div>
+            ${d.daily.length ? `<svg viewBox="0 0 600 180" width="100%" height="180" style="display:block">
+              ${d.daily.map((r, i) => { const w = 600 / d.daily.length; const h = r.sent / maxDaily * 140; const rh = r.replied / maxDaily * 140; return `<rect x="${i * w + 2}" y="${160 - h}" width="${Math.max(2, w - 4)}" height="${h}" rx="3" fill="#5CC8FF"><title>${r.day} 발송 ${r.sent}</title></rect><circle cx="${i * w + w / 2}" cy="${160 - rh}" r="3" fill="#2EB872"><title>${r.day} 응답 ${r.replied}</title></circle><text x="${i * w + w / 2}" y="175" font-size="9" text-anchor="middle" fill="#6B7075">${d.daily.length <= 15 || i % 3 === 0 ? r.day.slice(5) : ''}</text>`; }).join('')}
+            </svg>` : '<div class="empty">최근 30일 발송 내역이 없습니다.</div>'}
+            <hr>
+            <div class="grid grid-3">
+              ${d.byKind.map(k => `<div><div class="muted small">${kindName(k.kind)} 캠페인</div><div style="font-size:20px;font-weight:800">${fmt(k.campaigns)}건</div><div class="small muted">발송 ${fmt(k.sent)} · 실패 ${fmt(k.failed)}</div></div>`).join('')}
+              <div><div class="muted small">업체 DB</div><div style="font-size:20px;font-weight:800">${fmt(d.counts.companies)}</div><div class="small muted">이메일 보유 ${fmt(d.counts.companiesWithEmail)}</div></div>
+              <div><div class="muted small">영업정지 / 기광고주</div><div style="font-size:20px;font-weight:800">${fmt(d.counts.blocked)} / ${fmt(d.counts.advertisers)}</div></div>
+              <div><div class="muted small">레퍼런스 / 뉴스레터</div><div style="font-size:20px;font-weight:800">${fmt(d.counts.references)} / ${fmt(d.counts.newsletters)}</div></div>
+            </div>
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-head"><h2>최근 발송 캠페인</h2><a href="#/mail/history" class="small">전체 보기</a></div>
+            <div class="table-wrap"><table><thead><tr><th>일시</th><th>구분</th><th>업종</th><th>제목</th><th class="num">발송/실패/제외</th><th>상태</th></tr></thead>
+            <tbody>${d.recent.length ? d.recent.map(c => `<tr><td class="small">${dt(c.created_at)}</td><td>${tag(kindName(c.kind), c.kind === 'newsletter' ? 'info' : 'dark')}</td><td>${esc(c.industry || '-')}</td><td><span class="ellipsis">${esc(c.subject)}</span></td><td class="num">${c.sent}/${c.failed}/${c.skipped}</td><td>${statusTag(c.status)}</td></tr>`).join('') : '<tr><td colspan="6" class="empty">발송 내역이 없습니다.</td></tr>'}</tbody></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>업종별 DB 현황</h2><a href="#/collect" class="small">DB수집</a></div>
+            <div class="table-wrap"><table><thead><tr><th>업종</th><th class="num">업체 수</th><th class="num">이메일 보유</th><th style="width:40%"></th></tr></thead>
+            <tbody>${d.companiesByIndustry.length ? d.companiesByIndustry.map(r => `<tr><td><b>${esc(r.industry)}</b></td><td class="num">${fmt(r.n)}</td><td class="num">${fmt(r.withEmail)}</td><td><div class="bar"><i style="width:${r.n / Math.max(1, d.companiesByIndustry[0].n) * 100}%"></i></div></td></tr>`).join('') : '<tr><td colspan="4" class="empty">등록된 업체 DB가 없습니다.</td></tr>'}</tbody></table></div>
+          </div>
+        </div>`;
+      $('#dApply').onclick = () => render($('#dFrom').value, $('#dTo').value);
+      $('#dReset').onclick = () => render();
+    };
+    await render();
+  };
+
+  // =====================================================================
+  // 2. DB수집
+  // =====================================================================
+  routes.collect = async () => {
+    $('#pageTitle').textContent = 'DB수집';
+    $('#content').innerHTML = `
+      <div class="tabs"><button class="tab active" data-tab="platform">플랫폼/카테고리 수집</button><button class="tab" data-tab="excel">엑셀 업로드</button><button class="tab" data-tab="list">수집된 업체 DB</button></div>
+      <div id="tab-platform">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-head"><div><h2>플랫폼 선택</h2><div class="sub">여러 플랫폼을 동시에 선택할 수 있습니다</div></div></div>
+            <div class="chips" id="platformChips">${META.platforms.map(p => `<label class="chip"><input type="checkbox" value="${p.key}">${esc(p.name)}</label>`).join('')}</div>
+            <div class="inline mt"><button class="btn btn-xs" id="pAll">전체 선택</button><button class="btn btn-xs" id="pNone">해제</button></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>카테고리 선택</h2><div class="sub">대 · 중 · 소 카테고리별로 업체와 웹사이트 링크를 수집합니다</div></div></div>
+            <div class="form-row" id="catSel"></div>
+            <label class="field"><span>검색 키워드 (선택)</span><input name="keyword" placeholder="비워두면 선택한 소/중/대분류명으로 검색"><span class="help">예: 비건 화장품, 반려동물 사료 등 더 구체적인 키워드로 수집할 수 있습니다.</span></label>
+            <div class="inline"><button class="btn btn-primary" id="runCollect">수집 시작</button><span class="small muted" id="smtpNaverHint"></span></div>
+          </div>
+        </div>
+        <div class="note">네이버는 네이버 검색 API(쇼핑)로 판매처명·링크를 수집합니다 (환경변수 NAVER_CLIENT_ID / NAVER_CLIENT_SECRET 필요). 그 외 플랫폼은 검색 페이지에서 판매자/브랜드 링크를 추출하며, 봇 차단 시 결과가 없을 수 있습니다. 이 경우 <b>엑셀 업로드</b>로 카테고리별 DB를 추가해 주세요.</div>
+        <div class="card">
+          <div class="card-head"><h2>수집 작업 현황</h2><button class="btn btn-sm" id="refreshJobs">새로고침</button></div>
+          <div id="jobs"></div>
+        </div>
+      </div>
+      <div id="tab-excel" hidden>
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-head"><div><h2>엑셀 파일로 DB 추가</h2><div class="sub">업체명 · 웹사이트 · 이메일 · 전화번호 · 특이사항 컬럼을 자동 인식합니다</div></div><a class="btn btn-sm" href="/api/templates/companies">템플릿 다운로드</a></div>
+            <div class="form-row" id="catSelExcel"></div>
+            <label class="field"><span>플랫폼 (선택)</span><select name="platform">${opts(META.platforms.map(p => p.name), '', '플랫폼 선택')}</select></label>
+            <div class="inline mb"><label class="check"><input type="checkbox" id="allSheets"> 모든 시트 읽기</label><label class="check"><input type="checkbox" id="sheetAsIndustry"> 시트 이름을 업종으로 사용</label></div>
+            <div class="dropzone" id="dzCompanies" data-text="엑셀(.xlsx/.xls/.csv) 파일을 끌어다 놓거나 클릭"></div>
+            <div class="inline mt"><button class="btn btn-primary" id="uploadCompanies" disabled>업로드 및 등록</button><span id="uploadResult" class="small muted"></span></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>인식 가능한 컬럼명</h2></div>
+            <table><tbody>
+              <tr><th>업체명</th><td>업체명, 회사명, 상호, 브랜드, 광고주, 쇼핑몰명, 스토어명</td></tr>
+              <tr><th>웹사이트</th><td>웹사이트, 사이트, 홈페이지, URL, 링크, 스토어링크</td></tr>
+              <tr><th>이메일</th><td>이메일, 메일, E-mail (여러 개는 쉼표로 구분)</td></tr>
+              <tr><th>전화번호</th><td>전화번호, 연락처, 전화, TEL</td></tr>
+              <tr><th>업종/분류</th><td>업종, 대분류, 중분류, 소분류 (없으면 좌측 선택값 적용)</td></tr>
+              <tr><th>특이사항</th><td>특이사항, 비고, 메모, 담당자</td></tr>
+            </tbody></table>
+            <p class="small muted">헤더가 없는 파일은 A열 업체명 · B열 웹사이트 · C열 이메일 · D열 전화번호 순으로 읽습니다. 같은 이메일 또는 같은 업체명+도메인은 중복으로 건너뜁니다.</p>
+          </div>
+        </div>
+      </div>
+      <div id="tab-list" hidden></div>`;
+    categorySelects($('#catSel'));
+    categorySelects($('#catSelExcel'));
+    $$('.tab').forEach(b => b.onclick = () => { $$('.tab').forEach(x => x.classList.toggle('active', x === b)); ['platform', 'excel', 'list'].forEach(t => $('#tab-' + t).hidden = t !== b.dataset.tab); if (b.dataset.tab === 'list') renderCompanyList($('#tab-list')); });
+    $$('#platformChips .chip').forEach(c => c.addEventListener('change', () => c.classList.toggle('on', $('input', c).checked)));
+    $('#pAll').onclick = () => $$('#platformChips .chip').forEach(c => { $('input', c).checked = true; c.classList.add('on'); });
+    $('#pNone').onclick = () => $$('#platformChips .chip').forEach(c => { $('input', c).checked = false; c.classList.remove('on'); });
+
+    const loadJobs = async () => {
+      const jobs = await api('/collect/jobs');
+      $('#jobs').innerHTML = jobs.length ? `<div class="table-wrap"><table><thead><tr><th>일시</th><th>플랫폼</th><th>카테고리</th><th>키워드</th><th>상태</th><th class="num">수집/신규</th><th>메시지</th><th></th></tr></thead><tbody>
+        ${jobs.map(j => `<tr><td class="small">${dt(j.created_at)}</td><td>${esc(platformName(j.platform))}</td><td>${esc([j.industry, j.category_mid, j.category_sub].filter(Boolean).join(' > ') || '-')}</td><td>${esc(j.keyword || '-')}</td><td>${statusTag(j.status)}</td><td class="num">${j.found}/${j.added}</td><td class="small">${esc(j.message || '')}</td><td><button class="btn btn-xs" data-del-job="${j.id}">삭제</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">수집 작업이 없습니다.</div>';
+      $$('[data-del-job]').forEach(b => b.onclick = async () => { await api('/collect/jobs/' + b.dataset.delJob, { method: 'DELETE' }); loadJobs(); });
+      if (jobs.some(j => j.status === 'queued' || j.status === 'running')) { if (!pollTimer) pollTimer = setInterval(loadJobs, 3000); }
+      else if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    };
+    $('#refreshJobs').onclick = loadJobs;
+    $('#runCollect').onclick = async () => {
+      const platforms = $$('#platformChips input:checked').map(i => i.value);
+      if (!platforms.length) return toast('플랫폼을 선택해 주세요.', 'bad');
+      const body = { platforms, industry: $('#catSel [name=industry]').value, category_mid: $('#catSel [name=category_mid]').value, category_sub: $('#catSel [name=category_sub]').value, keyword: $('[name=keyword]').value.trim() };
+      if (!body.industry && !body.keyword) return toast('대분류 또는 키워드를 입력해 주세요.', 'bad');
+      try { await api('/collect/jobs', { method: 'POST', body }); toast(`${platforms.length}개 플랫폼 수집을 시작했습니다.`, 'ok'); loadJobs(); } catch (e) { toast(e.message, 'bad'); }
+    };
+    await loadJobs();
+
+    let excelFile = null;
+    fileDrop($('#dzCompanies'), f => { excelFile = f; $('#uploadCompanies').disabled = false; });
+    $('#uploadCompanies').onclick = async () => {
+      if (!excelFile) return;
+      const fd = new FormData();
+      fd.append('file', excelFile);
+      fd.append('industry', $('#catSelExcel [name=industry]').value);
+      fd.append('category_mid', $('#catSelExcel [name=category_mid]').value);
+      fd.append('category_sub', $('#catSelExcel [name=category_sub]').value);
+      fd.append('platform', $('#tab-excel [name=platform]').value);
+      fd.append('allSheets', $('#allSheets').checked ? '1' : '0');
+      fd.append('sheetAsIndustry', $('#sheetAsIndustry').checked ? '1' : '0');
+      $('#uploadCompanies').disabled = true; $('#uploadResult').textContent = '업로드 중…';
+      try { const r = await api('/companies/import', { method: 'POST', body: fd }); $('#uploadResult').textContent = `파일 ${fmt(r.parsed)}행 → 신규 ${fmt(r.added)}건 등록, 중복 ${fmt(r.duplicated)}건 제외`; toast('등록 완료', 'ok'); }
+      catch (e) { $('#uploadResult').textContent = ''; toast(e.message, 'bad'); }
+      $('#uploadCompanies').disabled = false;
+    };
+  };
+
+  // 업체 DB 목록 (DB수집 탭 + 관리>고객 등록 공용)
+  async function renderCompanyList(container, preset = {}) {
+    const state = { q: '', industry: preset.industry || '', platform: '', hasEmail: '', page: 1, size: 50 };
+    const draw = async () => {
+      const d = await api(`/companies?q=${encodeURIComponent(state.q)}&industry=${encodeURIComponent(state.industry)}&platform=${encodeURIComponent(state.platform)}&hasEmail=${state.hasEmail}&page=${state.page}&size=${state.size}`);
+      container.innerHTML = `<div class="card">
+        <div class="card-head"><div><h2>업체 DB <span class="muted small">총 ${fmt(d.total)}건</span></h2></div>
+          <div class="inline"><a class="btn btn-sm" href="/api/companies/export?industry=${encodeURIComponent(state.industry)}">엑셀 내보내기</a><button class="btn btn-sm btn-primary" id="addCompany">업체 추가</button></div></div>
+        <div class="inline mb">
+          <input class="input" style="width:220px" placeholder="업체명/이메일/사이트 검색" id="cq" value="${esc(state.q)}">
+          <select class="select" style="width:150px" id="cind">${industryOpts(state.industry, '전체 업종')}</select>
+          <select class="select" style="width:140px" id="cplat">${opts(META.platforms.map(p => p.key), state.platform, '전체 플랫폼').replace(/>([a-z0-9]+)</g, (m, k) => '>' + platformName(k) + '<')}</select>
+          <label class="check"><input type="checkbox" id="cmail" ${state.hasEmail ? 'checked' : ''}> 이메일 보유만</label>
+          <button class="btn btn-sm" id="csearch">검색</button>
+          <button class="btn btn-sm btn-danger" id="cdel" disabled>선택 삭제</button>
+        </div>
+        <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="callchk"></th><th>업체명</th><th>웹사이트</th><th>업종</th><th>분류</th><th>이메일</th><th>전화번호</th><th>특이사항</th><th>출처</th><th></th></tr></thead>
+        <tbody>${d.rows.length ? d.rows.map(c => `<tr><td><input type="checkbox" class="crow" value="${c.id}"></td><td><b>${esc(c.name)}</b></td><td>${c.website ? `<a href="${esc(/^https?:/.test(c.website) ? c.website : 'https://' + c.website)}" target="_blank" rel="noopener" class="ellipsis" style="max-width:200px">${esc(c.website)}</a>` : '-'}</td><td>${esc(c.industry || '-')}</td><td class="small">${esc([c.category_mid, c.category_sub].filter(Boolean).join(' > '))}</td><td>${esc(c.email || '-')}</td><td class="small">${esc(c.phone || '')}</td><td class="small"><span class="ellipsis" style="max-width:180px" title="${esc(c.note)}">${esc(c.note || '')}</span></td><td class="small">${esc(c.platform ? platformName(c.platform) : c.source)}</td><td class="inline"><button class="btn btn-xs" data-edit="${c.id}">수정</button><button class="btn btn-xs btn-danger" data-del="${c.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="10" class="empty">업체가 없습니다.</td></tr>'}</tbody></table></div>
+        <div class="pager"><span>${fmt((state.page - 1) * state.size + 1)}–${fmt(Math.min(state.page * state.size, d.total))} / ${fmt(d.total)}</span><span class="inline"><button class="btn btn-xs" id="cprev" ${state.page <= 1 ? 'disabled' : ''}>이전</button><button class="btn btn-xs" id="cnext" ${state.page * state.size >= d.total ? 'disabled' : ''}>다음</button></span></div>
+      </div>`;
+      $('#csearch', container).onclick = () => { state.q = $('#cq', container).value; state.industry = $('#cind', container).value; state.platform = $('#cplat', container).value; state.hasEmail = $('#cmail', container).checked ? '1' : ''; state.page = 1; draw(); };
+      $('#cq', container).onkeydown = e => { if (e.key === 'Enter') $('#csearch', container).click(); };
+      $('#cprev', container).onclick = () => { state.page--; draw(); };
+      $('#cnext', container).onclick = () => { state.page++; draw(); };
+      const updDel = () => { $('#cdel', container).disabled = !$$('.crow:checked', container).length; };
+      $('#callchk', container).onchange = e => { $$('.crow', container).forEach(c => c.checked = e.target.checked); updDel(); };
+      $$('.crow', container).forEach(c => c.onchange = updDel);
+      $('#cdel', container).onclick = async () => { const ids = $$('.crow:checked', container).map(c => Number(c.value)); if (!(await confirmBox(`${ids.length}건을 삭제할까요?`))) return; await api('/companies/bulk-delete', { method: 'POST', body: { ids } }); toast('삭제했습니다.'); draw(); };
+      $$('[data-del]', container).forEach(b => b.onclick = async () => { if (!(await confirmBox('삭제할까요?'))) return; await api('/companies/' + b.dataset.del, { method: 'DELETE' }); draw(); });
+      $$('[data-edit]', container).forEach(b => b.onclick = () => companyForm(d.rows.find(r => r.id == b.dataset.edit), draw));
+      $('#addCompany', container).onclick = () => companyForm({ industry: state.industry }, draw);
+    };
+    await draw();
+  }
+
+  function companyForm(c = {}, done) {
+    const m = modal(`<div class="modal-head"><h3>${c.id ? '업체 수정' : '업체 추가'}</h3><button class="btn btn-xs" data-close>닫기</button></div>
+      <form id="cf"><div class="form-row">
+        <label class="field"><span>업체명 *</span><input name="name" required value="${esc(c.name || '')}"></label>
+        <label class="field"><span>웹사이트</span><input name="website" value="${esc(c.website || '')}"></label>
+        <label class="field"><span>이메일</span><input name="email" value="${esc(c.email || '')}"></label>
+        <label class="field"><span>전화번호</span><input name="phone" value="${esc(c.phone || '')}"></label></div>
+        <div class="form-row" id="cfCat"></div>
+        <div class="form-row"><label class="field"><span>플랫폼</span><select name="platform">${opts(META.platforms.map(p => p.key), c.platform || '', '선택').replace(/>([a-z0-9]+)</g, (m2, k) => '>' + platformName(k) + '<')}</select></label></div>
+        <label class="field"><span>특이사항</span><textarea name="note" style="min-height:70px">${esc(c.note || '')}</textarea></label>
+        <div class="modal-foot"><button class="btn" type="button" data-close>취소</button><button class="btn btn-primary" type="submit">저장</button></div></form>`);
+    categorySelects($('#cfCat', m.el), { industry: c.industry, mid: c.category_mid, sub: c.category_sub });
+    $('#cf', m.el).onsubmit = async (e) => {
+      e.preventDefault();
+      const body = Object.fromEntries(new FormData(e.target).entries());
+      try { if (c.id) await api('/companies/' + c.id, { method: 'PUT', body }); else await api('/companies', { method: 'POST', body }); m.close(); toast('저장했습니다.', 'ok'); done && done(); }
+      catch (err) { toast(err.message, 'bad'); }
+    };
+  }
+
+  // =====================================================================
+  // 3. 레퍼런스 (레퍼런스 / 뉴스레터 등록·관리)
+  // =====================================================================
+  routes.references = async (sub) => {
+    $('#pageTitle').textContent = '레퍼런스';
+    await renderDocuments($('#content'), sub === 'newsletter' ? 'newsletter' : 'reference');
+  };
+
+  async function renderDocuments(container, kind = 'reference', fixedIndustry = '') {
+    let filter = fixedIndustry;
+    const draw = async () => {
+      const docs = await api(`/documents?kind=${kind}&industry=${encodeURIComponent(filter)}`);
+      container.innerHTML = `
+        <div class="tabs"><button class="tab ${kind === 'reference' ? 'active' : ''}" data-k="reference">레퍼런스 등록</button><button class="tab ${kind === 'newsletter' ? 'active' : ''}" data-k="newsletter">뉴스레터 등록</button></div>
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-head"><div><h2>${kindName(kind)} 등록</h2><div class="sub">업종별로 PPT · PDF 파일을 자유롭게 등록하면 메일 발송 시 첨부파일로 선택할 수 있습니다</div></div></div>
+            <form id="docForm">
+              <div class="form-row">
+                <label class="field"><span>업종 *</span><select name="industry" required>${industryOpts(fixedIndustry)}</select></label>
+                <label class="field"><span>제목</span><input name="title" placeholder="비워두면 파일명 사용"></label>
+              </div>
+              <label class="field"><span>설명 (선택)</span><input name="description" placeholder="예: 2026 상반기 뷰티 업종 성과 레퍼런스"></label>
+              <div class="dropzone" id="dzDoc" data-text="PPT · PDF 파일을 끌어다 놓거나 클릭하여 선택 (최대 50MB)"></div>
+              <div class="inline mt"><button class="btn btn-primary" type="submit" id="docSubmit" disabled>등록</button><span class="small muted" id="docMsg"></span></div>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>${kindName(kind)} 목록 <span class="muted small">${docs.length}건</span></h2></div><select class="select" style="width:160px" id="docFilter">${industryOpts(filter, '전체 업종')}</select></div>
+            <div class="table-wrap"><table><thead><tr><th>업종</th><th>제목</th><th>파일</th><th class="num">크기</th><th>등록일</th><th></th></tr></thead>
+            <tbody>${docs.length ? docs.map(d => `<tr><td>${tag(d.industry, 'info')}</td><td><b>${esc(d.title)}</b>${d.description ? `<div class="small muted">${esc(d.description)}</div>` : ''}</td><td><a href="/api/documents/${d.id}/download" class="small">${esc(d.filename)}</a></td><td class="num small">${(d.size / 1024 / 1024).toFixed(1)}MB</td><td class="small">${dt(d.created_at).slice(0, 10)}</td><td class="inline"><button class="btn btn-xs" data-edit="${d.id}">수정</button><button class="btn btn-xs btn-danger" data-del="${d.id}">삭제</button></td></tr>`).join('') : `<tr><td colspan="6" class="empty">등록된 ${kindName(kind)}가 없습니다.</td></tr>`}</tbody></table></div>
+          </div>
+        </div>`;
+      $$('.tab', container).forEach(b => b.onclick = () => { kind = b.dataset.k; draw(); });
+      $('#docFilter', container).onchange = e => { filter = e.target.value; draw(); };
+      let file = null;
+      fileDrop($('#dzDoc', container), f => { file = f; $('#docSubmit', container).disabled = false; }, '.pdf,.ppt,.pptx,.doc,.docx,.xlsx,.png,.jpg,.jpeg,.zip');
+      $('#docForm', container).onsubmit = async (e) => {
+        e.preventDefault();
+        if (!file) return;
+        const fd = new FormData(e.target); fd.append('file', file); fd.append('kind', kind);
+        $('#docSubmit', container).disabled = true; $('#docMsg', container).textContent = '업로드 중…';
+        try { await api('/documents', { method: 'POST', body: fd }); toast('등록했습니다.', 'ok'); draw(); } catch (err) { toast(err.message, 'bad'); $('#docSubmit', container).disabled = false; $('#docMsg', container).textContent = ''; }
+      };
+      $$('[data-del]', container).forEach(b => b.onclick = async () => { if (!(await confirmBox('삭제할까요? 파일도 함께 삭제됩니다.'))) return; await api('/documents/' + b.dataset.del, { method: 'DELETE' }); draw(); });
+      $$('[data-edit]', container).forEach(b => b.onclick = () => {
+        const d = docs.find(x => x.id == b.dataset.edit);
+        const m = modal(`<div class="modal-head"><h3>${kindName(kind)} 수정</h3><button class="btn btn-xs" data-close>닫기</button></div><form id="ef">
+          <label class="field"><span>업종</span><select name="industry">${industryOpts(d.industry)}</select></label>
+          <label class="field"><span>제목</span><input name="title" value="${esc(d.title)}"></label>
+          <label class="field"><span>설명</span><input name="description" value="${esc(d.description)}"></label>
+          <div class="modal-foot"><button class="btn" type="button" data-close>취소</button><button class="btn btn-primary">저장</button></div></form>`);
+        $('#ef', m.el).onsubmit = async (e) => { e.preventDefault(); await api('/documents/' + d.id, { method: 'PUT', body: Object.fromEntries(new FormData(e.target).entries()) }); m.close(); draw(); };
+      });
+    };
+    await draw();
+  }
+
+  // =====================================================================
+  // 4. 메일 발송
+  // =====================================================================
+  routes.mail = async (sub) => {
+    $('#pageTitle').textContent = '메일 발송';
+    const tab = sub === 'newsletter' ? 'newsletter' : sub === 'history' ? 'history' : 'reference';
+    $('#content').innerHTML = `<div class="tabs">
+      <button class="tab ${tab === 'reference' ? 'active' : ''}" data-t="reference">레퍼런스 발송</button>
+      <button class="tab ${tab === 'newsletter' ? 'active' : ''}" data-t="newsletter">뉴스레터 발송</button>
+      <button class="tab ${tab === 'history' ? 'active' : ''}" data-t="history">발송내역</button></div><div id="mailBody"></div>`;
+    $$('.tab').forEach(b => b.onclick = () => { location.hash = '#/mail/' + b.dataset.t; });
+    if (tab === 'history') return renderHistory($('#mailBody'));
+    return renderCompose($('#mailBody'), tab);
+  };
+
+  const DEFAULT_BODY = {
+    reference: `안녕하세요, {{업체명}} 담당자님.\n\n디지털 마케팅 에이전시 위플랫폼입니다.\n콘텐츠 기획과 광고 운영을 한 팀에서 진행하며, {{업종}} 업종에서 실제 성과를 낸 레퍼런스를 첨부드립니다.\n\n현재 운영 중인 광고의 무료 진단을 제안드리니, 관심 있으시면 이 메일에 회신 부탁드립니다.\n\n감사합니다.\n위플랫폼 드림\ncontact@weplatform.kr`,
+    newsletter: `안녕하세요, {{업체명}} 담당자님.\n\n위플랫폼이 준비한 {{업종}} 업종 마케팅 뉴스레터를 보내드립니다.\n이번 호에는 2026 온라인 광고 시장 트렌드와 업종별 성과 포인트를 담았습니다.\n\n자세한 내용은 첨부 파일을 확인해 주세요.\n\n감사합니다.\n위플랫폼 드림`,
+  };
+
+  async function renderCompose(container, kind) {
+    const docs = await api(`/documents?kind=${kind}`);
+    const isNews = kind === 'newsletter';
+    container.innerHTML = `
+      ${!META.smtp.configured ? '<div class="note warn">SMTP 계정이 설정되지 않았습니다. 환경변수 SMTP_USER / SMTP_PASS를 확인해 주세요.</div>' : ''}
+      <div class="grid grid-2">
+        <div>
+          <div class="card">
+            <div class="card-head"><div><h2>1. ${kindName(kind)} 선택</h2><div class="sub">업종을 고르면 해당 업종의 ${kindName(kind)}가 표시됩니다</div></div></div>
+            <div class="form-row">
+              <label class="field"><span>업종</span><select id="mIndustry">${industryOpts('', '업종 선택')}</select></label>
+              <label class="field"><span>${kindName(kind)} 파일 (첨부)</span><select id="mDoc"><option value="">첨부 없음</option></select></label>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>2. 수신 대상</h2><div class="sub">영업정지 리스트는 자동으로 제외됩니다</div></div></div>
+            ${isNews ? `
+              <label class="check mb"><input type="checkbox" id="mAdv" checked> 등록된 <b>기광고주</b> 전체에게 발송</label><br>
+              <label class="check mb"><input type="checkbox" id="mComp"> 선택한 업종의 업체 DB에도 발송 (이메일 보유 업체)</label>` : `
+              <label class="check mb"><input type="checkbox" id="mComp" checked> 선택한 업종의 업체 DB (이메일 보유 업체) 전체</label><br>
+              <label class="check mb"><input type="checkbox" id="mExAdv" checked> 기광고주 제외 (기존 거래 업체는 레퍼런스 발송에서 제외)</label>`}
+            <label class="field mt"><span>메일 주소 대량 기입</span><textarea id="mManual" placeholder="한 줄에 하나씩 입력 (쉼표/세미콜론 구분도 가능)&#10;예)&#10;abc@company.com&#10;업체명 <ceo@brand.co.kr>&#10;브랜드명, hello@brand.com"></textarea><span class="help">업체명을 함께 적으면 본문의 {{업체명}} 자리에 들어갑니다.</span></label>
+            <div class="inline"><button class="btn" id="mPreview">대상 미리보기</button><span id="mPreviewMsg" class="small muted"></span></div>
+            <div id="mPreviewBox" class="preview-box mt" hidden></div>
+          </div>
+        </div>
+        <div>
+          <div class="card">
+            <div class="card-head"><div><h2>3. 발송 내용</h2><div class="sub">{{업체명}} {{업종}} {{발송자}} 치환 사용 가능</div></div></div>
+            <div class="form-row">
+              <label class="field"><span>발송자 이름</span><input id="mSender" value="위플랫폼" placeholder="예: 위플랫폼 영업팀 홍길동"></label>
+              <label class="field"><span>회신 받을 주소 (선택)</span><input id="mReply" placeholder="비워두면 ${esc(META.smtp.from || '')}"></label>
+            </div>
+            <label class="field"><span>제목 *</span><input id="mSubject" value="${isNews ? '[위플랫폼] {{업종}} 업종 마케팅 뉴스레터' : '[위플랫폼] {{업종}} 업종 광고 성과 레퍼런스 및 무료 진단 제안'}"></label>
+            <label class="field"><span>본문 *</span><textarea id="mBodyText" style="min-height:260px">${esc(DEFAULT_BODY[kind])}</textarea></label>
+            <div class="inline">
+              <input class="input" style="width:230px" id="mTestTo" placeholder="테스트 수신 주소">
+              <button class="btn" id="mTest">테스트 발송</button>
+              <span style="flex:1"></span>
+              <button class="btn btn-accent" id="mSend">대량 발송 시작</button>
+            </div>
+            <div class="small muted mt inline">발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''}) · 메일 간 1.5초 간격으로 순차 발송 <button class="btn btn-xs" id="mVerify">SMTP 연결 테스트</button><span id="mVerifyMsg"></span></div>
+          </div>
+        </div>
+      </div>`;
+    const docSel = $('#mDoc', container);
+    const fillDocs = () => { const ind = $('#mIndustry', container).value; const list = docs.filter(d => !ind || d.industry === ind); docSel.innerHTML = '<option value="">첨부 없음</option>' + list.map(d => `<option value="${d.id}">[${esc(d.industry)}] ${esc(d.title)} (${esc(d.filename)})</option>`).join(''); if (list.length) docSel.value = list[0].id; };
+    $('#mIndustry', container).onchange = fillDocs; fillDocs();
+    const payload = () => ({
+      kind, industry: $('#mIndustry', container).value, documentId: docSel.value || null,
+      includeCompanies: $('#mComp', container).checked, includeAdvertisers: isNews && $('#mAdv', container).checked,
+      excludeAdvertisers: !isNews && $('#mExAdv', container).checked, manual: $('#mManual', container).value,
+      senderName: $('#mSender', container).value, senderEmail: $('#mReply', container).value.trim(), subject: $('#mSubject', container).value, body: $('#mBodyText', container).value,
+    });
+    const preview = async () => {
+      const p = payload();
+      $('#mPreviewMsg', container).textContent = '집계 중…';
+      try {
+        const r = await api('/mail/preview', { method: 'POST', body: p });
+        $('#mPreviewMsg', container).textContent = '';
+        const box = $('#mPreviewBox', container); box.hidden = false;
+        box.innerHTML = `<div class="stat-line"><span>대상 <b>${fmt(r.total)}</b></span><span style="color:var(--ok)">발송 가능 <b>${fmt(r.ok)}</b></span><span style="color:var(--bad)">제외 <b>${fmt(r.excluded)}</b></span><span class="muted">중복 ${fmt(r.duplicated)} · 형식오류 ${fmt(r.invalid)}</span></div>
+          ${r.excludedSample.length ? `<details class="mt"><summary class="small">제외 대상 보기 (${r.excluded}건 중 ${r.excludedSample.length})</summary><table class="mt"><tbody>${r.excludedSample.map(x => `<tr><td>${esc(x.name || '-')}</td><td>${esc(x.email)}</td><td>${tag(x.reason, 'warn')}</td></tr>`).join('')}</tbody></table></details>` : ''}
+          ${r.sample.length ? `<details class="mt"><summary class="small">발송 대상 샘플 (${r.sample.length})</summary><table class="mt"><tbody>${r.sample.map(x => `<tr><td>${esc(x.name || '-')}</td><td>${esc(x.email)}</td><td class="small muted">${esc(x.industry || '')}</td></tr>`).join('')}</tbody></table></details>` : ''}`;
+        return r;
+      } catch (e) { $('#mPreviewMsg', container).textContent = ''; toast(e.message, 'bad'); }
+    };
+    $('#mPreview', container).onclick = preview;
+    $('#mVerify', container).onclick = async () => {
+      const msg = $('#mVerifyMsg', container); msg.textContent = '확인 중…'; msg.style.color = '';
+      try { await api('/mail/smtp/verify', { method: 'POST', body: {} }); msg.textContent = '연결·인증 성공'; msg.style.color = 'var(--ok)'; }
+      catch (e) { msg.textContent = '실패: ' + e.message; msg.style.color = 'var(--bad)'; }
+    };
+    $('#mTest', container).onclick = async () => {
+      const to = $('#mTestTo', container).value.trim(); if (!to) return toast('테스트 수신 주소를 입력해 주세요.', 'bad');
+      const p = payload();
+      $('#mTest', container).disabled = true;
+      try { await api('/mail/test', { method: 'POST', body: { to, subject: p.subject, body: p.body, documentId: p.documentId, senderName: p.senderName } }); toast('테스트 메일을 보냈습니다.', 'ok'); } catch (e) { toast(e.message, 'bad'); }
+      $('#mTest', container).disabled = false;
+    };
+    $('#mSend', container).onclick = async () => {
+      const p = payload();
+      if (!p.subject.trim()) return toast('제목을 입력해 주세요.', 'bad');
+      const r = await preview(); if (!r) return;
+      if (!r.ok) return toast('발송 가능한 대상이 없습니다.', 'bad');
+      if (!(await confirmBox(`${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)`))) return;
+      $('#mSend', container).disabled = true;
+      try { const res = await api('/mail/send', { method: 'POST', body: p }); toast(`발송을 시작했습니다. (${fmt(res.total)}건)`, 'ok'); location.hash = '#/mail/history'; }
+      catch (e) { toast(e.message, 'bad'); $('#mSend', container).disabled = false; }
+    };
+  }
+
+  async function renderHistory(container) {
+    let kind = '';
+    const draw = async () => {
+      const list = await api(`/mail/campaigns?kind=${kind}`);
+      container.innerHTML = `<div class="card">
+        <div class="card-head"><div><h2>발송내역</h2><div class="sub">캠페인을 클릭하면 건별 발송 결과와 회신 상태를 관리할 수 있습니다</div></div>
+          <div class="inline"><select class="select" id="hKind" style="width:140px"><option value="">전체</option><option value="reference" ${kind === 'reference' ? 'selected' : ''}>레퍼런스</option><option value="newsletter" ${kind === 'newsletter' ? 'selected' : ''}>뉴스레터</option></select><button class="btn btn-sm" id="hRefresh">새로고침</button></div></div>
+        <div class="table-wrap"><table><thead><tr><th>일시</th><th>구분</th><th>업종</th><th>제목</th><th>첨부</th><th>발송자</th><th class="num">대상</th><th class="num">발송</th><th class="num">실패</th><th class="num">제외</th><th>진행</th><th>상태</th><th></th></tr></thead>
+        <tbody>${list.length ? list.map(c => `<tr style="cursor:pointer" data-open="${c.id}"><td class="small">${dt(c.created_at)}</td><td>${tag(kindName(c.kind), c.kind === 'newsletter' ? 'info' : 'dark')}</td><td>${esc(c.industry || '-')}</td><td><span class="ellipsis" style="max-width:240px">${esc(c.subject)}</span></td><td class="small"><span class="ellipsis" style="max-width:160px">${esc(c.document_title || '-')}</span></td><td class="small">${esc(c.sender_name)}</td><td class="num">${c.total}</td><td class="num">${c.sent}</td><td class="num">${c.failed}</td><td class="num">${c.skipped}</td><td style="width:110px"><div class="progress"><i style="width:${c.total ? (c.sent + c.failed) / c.total * 100 : 100}%"></i></div></td><td>${statusTag(c.status)}${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ''}</td><td class="inline"><a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export" onclick="event.stopPropagation()">엑셀</a><button class="btn btn-xs btn-danger" data-delc="${c.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="13" class="empty">발송 내역이 없습니다.</td></tr>'}</tbody></table></div></div>`;
+      $('#hKind', container).onchange = e => { kind = e.target.value; draw(); };
+      $('#hRefresh', container).onclick = draw;
+      $$('[data-open]', container).forEach(tr => tr.onclick = () => openCampaign(tr.dataset.open, draw));
+      $$('[data-delc]', container).forEach(b => b.onclick = async (e) => { e.stopPropagation(); if (!(await confirmBox('이 발송내역을 삭제할까요?'))) return; await api('/mail/campaigns/' + b.dataset.delc, { method: 'DELETE' }); draw(); });
+      if (list.some(c => c.status === 'sending' || c.status === 'queued')) { if (!pollTimer) pollTimer = setInterval(draw, 4000); } else if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    };
+    await draw();
+  }
+
+  async function openCampaign(id, onChange) {
+    const { campaign: c, sends } = await api('/mail/campaigns/' + id);
+    const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 첨부 ${esc(c.document_title || '없음')} · 발송자 ${esc(c.sender_name)}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
+      <div class="stat-line mb"><span>대상 <b>${c.total}</b></span><span style="color:var(--ok)">발송 <b>${c.sent}</b></span><span style="color:var(--bad)">실패 <b>${c.failed}</b></span><span class="muted">제외 ${c.skipped}</span><span>${statusTag(c.status)}</span>
+        <span style="flex:1"></span>${c.failed ? `<button class="btn btn-xs" id="retry">실패 건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
+      <div class="inline mb"><span class="small muted">선택 항목 회신상태 일괄 변경:</span>${['회신', '관심', '미팅', '거절', '미응답'].map(s => `<button class="btn btn-xs" data-bulk="${s}">${s}</button>`).join('')}</div>
+      <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="sAll"></th><th>업체명</th><th>이메일</th><th>업종</th><th>발송</th><th>회신상태</th><th>메모</th><th>발송시각</th></tr></thead>
+      <tbody>${sends.map(s => `<tr><td><input type="checkbox" class="srow" value="${s.id}" ${s.status !== 'sent' ? 'disabled' : ''}></td><td>${esc(s.company_name || '-')}</td><td class="small">${esc(s.email)}</td><td class="small">${esc(s.industry || '')}</td><td>${statusTag(s.status)}${s.error ? `<div class="small muted" title="${esc(s.error)}">${esc(s.error.slice(0, 40))}</div>` : ''}</td>
+        <td>${s.status === 'sent' ? `<select class="select btn-xs" data-reply="${s.id}" style="width:auto;padding:4px 6px">${['미응답', '회신', '관심', '미팅', '거절'].map(v => `<option ${v === s.reply_status ? 'selected' : ''}>${v}</option>`).join('')}</select>` : '-'}</td>
+        <td>${s.status === 'sent' ? `<input class="input" data-memo="${s.id}" value="${esc(s.reply_memo || '')}" placeholder="메모" style="padding:4px 6px;width:140px">` : ''}</td><td class="small">${dt(s.sent_at)}</td></tr>`).join('')}</tbody></table></div>
+      <div class="small muted mt">회신 상태를 바꾸면 바로 저장되며 대시보드 성과에 반영됩니다.</div>`, { wide: true });
+    $$('[data-reply]', m.el).forEach(sel => sel.onchange = async () => { await api('/mail/sends/' + sel.dataset.reply, { method: 'PUT', body: { reply_status: sel.value, reply_memo: $(`[data-memo="${sel.dataset.reply}"]`, m.el).value } }); toast('저장됨', 'ok'); });
+    $$('[data-memo]', m.el).forEach(inp => inp.onchange = async () => { await api('/mail/sends/' + inp.dataset.memo, { method: 'PUT', body: { reply_status: $(`[data-reply="${inp.dataset.memo}"]`, m.el).value, reply_memo: inp.value } }); toast('저장됨', 'ok'); });
+    $('#sAll', m.el).onchange = e => $$('.srow:not(:disabled)', m.el).forEach(c => c.checked = e.target.checked);
+    $$('[data-bulk]', m.el).forEach(b => b.onclick = async () => { const ids = $$('.srow:checked', m.el).map(c => Number(c.value)); if (!ids.length) return toast('항목을 선택해 주세요.', 'bad'); await api('/mail/sends/bulk-status', { method: 'POST', body: { ids, reply_status: b.dataset.bulk } }); toast(`${ids.length}건 변경`, 'ok'); m.close(); openCampaign(id, onChange); });
+    const r = $('#retry', m.el); if (r) r.onclick = async () => { await api(`/mail/campaigns/${id}/retry`, { method: 'POST' }); toast('재발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
+  }
+
+  // =====================================================================
+  // 5. 관리
+  // =====================================================================
+  routes.manage = async (sub = 'blocked') => {
+    const titles = { blocked: '영업정지 리스트', advertisers: '기광고주', customers: '업종별 고객 등록', references: '업종별 레퍼런스 등록', inquiries: '고객 관리' };
+    $('#pageTitle').textContent = '관리 · ' + (titles[sub] || '');
+    const c = $('#content');
+    if (sub === 'blocked') return renderBlocked(c);
+    if (sub === 'advertisers') return renderAdvertisers(c);
+    if (sub === 'customers') return renderCustomers(c);
+    if (sub === 'references') return renderManageReferences(c);
+    if (sub === 'inquiries') return renderInquiries(c);
+    return renderBlocked(c);
+  };
+
+  async function renderBlocked(container) {
+    const state = { q: '', page: 1, size: 100 };
+    const draw = async () => {
+      const d = await api(`/blocked?q=${encodeURIComponent(state.q)}&page=${state.page}&size=${state.size}`);
+      container.innerHTML = `
+        <div class="note">영업정지 리스트에 등록된 업체는 <b>대량 메일 발송 시 자동으로 제외</b>됩니다. 업체명 · 웹사이트 도메인 · 이메일(및 이메일 도메인) 기준으로 매칭합니다.</div>
+        <div class="grid grid-3">
+          <div class="card">
+            <div class="card-head"><h2>직접 추가</h2></div>
+            <form id="bf"><label class="field"><span>업체명 *</span><input name="name" required></label><label class="field"><span>웹사이트</span><input name="website" placeholder="https://..."></label><label class="field"><span>이메일</span><input name="email"></label><label class="field"><span>사유</span><input name="reason" placeholder="예: 수신거부 요청"></label><button class="btn btn-primary btn-block">추가</button></form>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>엑셀로 추가</h2></div>
+            <div class="dropzone" id="dzBlocked" data-text="업체명 · 웹사이트 · 이메일 컬럼이 있는 엑셀"></div>
+            <button class="btn btn-block mt" id="bUpload" disabled>업로드</button>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>구글 시트 동기화</h2></div>
+            <p class="small muted">기존 영업금지리스트 시트에서 새 항목을 가져옵니다. 시트 공유가 "링크가 있는 모든 사용자"여야 합니다.</p>
+            <a class="small" href="https://docs.google.com/spreadsheets/d/1HiPS_shPYzOQsdku3aeCy4DJDQwFNHgNkHyZdU12xy8/edit?gid=1264666892" target="_blank" rel="noopener">시트 열기 ↗</a>
+            <button class="btn btn-block mt" id="bSync">시트에서 가져오기</button><div class="small muted mt" id="bSyncMsg"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>영업정지 리스트 <span class="muted small">총 ${fmt(d.total)}건</span></h2><div class="inline"><input class="input" style="width:220px" id="bq" value="${esc(state.q)}" placeholder="업체명/사이트/이메일 검색"><button class="btn btn-sm" id="bsearch">검색</button><button class="btn btn-sm btn-danger" id="bdel" disabled>선택 삭제</button></div></div>
+          <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="ball"></th><th>업체명</th><th>웹사이트</th><th>이메일</th><th>전화</th><th>사유</th><th>등록일</th><th></th></tr></thead>
+          <tbody>${d.rows.length ? d.rows.map(r => `<tr><td><input type="checkbox" class="brow" value="${r.id}"></td><td><b>${esc(r.name)}</b></td><td class="small"><span class="ellipsis" style="max-width:220px" title="${esc(r.website)}">${esc(r.website)}</span></td><td class="small">${esc(r.email)}</td><td class="small">${esc(r.phone)}</td><td class="small">${esc(r.reason)}</td><td class="small">${esc(r.registered_at || dt(r.created_at).slice(0, 10))}</td><td><button class="btn btn-xs btn-danger" data-del="${r.id}">제거</button></td></tr>`).join('') : '<tr><td colspan="8" class="empty">없음</td></tr>'}</tbody></table></div>
+          <div class="pager"><span>${fmt((state.page - 1) * state.size + 1)}–${fmt(Math.min(state.page * state.size, d.total))} / ${fmt(d.total)}</span><span class="inline"><button class="btn btn-xs" id="bprev" ${state.page <= 1 ? 'disabled' : ''}>이전</button><button class="btn btn-xs" id="bnext" ${state.page * state.size >= d.total ? 'disabled' : ''}>다음</button></span></div>
+        </div>`;
+      $('#bf', container).onsubmit = async (e) => { e.preventDefault(); try { await api('/blocked', { method: 'POST', body: Object.fromEntries(new FormData(e.target).entries()) }); toast('추가했습니다.', 'ok'); draw(); } catch (err) { toast(err.message, 'bad'); } };
+      let file = null; fileDrop($('#dzBlocked', container), f => { file = f; $('#bUpload', container).disabled = false; });
+      $('#bUpload', container).onclick = async () => { const fd = new FormData(); fd.append('file', file); try { const r = await api('/blocked/import', { method: 'POST', body: fd }); toast(`${r.added}건 추가 (파일 ${r.parsed}행)`, 'ok'); draw(); } catch (e) { toast(e.message, 'bad'); } };
+      $('#bSync', container).onclick = async () => { $('#bSyncMsg', container).textContent = '가져오는 중…'; try { const r = await api('/blocked/sync-sheet', { method: 'POST', body: {} }); $('#bSyncMsg', container).textContent = `시트 ${fmt(r.fetched)}행 → 신규 ${fmt(r.added)}건 추가`; draw(); } catch (e) { $('#bSyncMsg', container).textContent = e.message; } };
+      $('#bsearch', container).onclick = () => { state.q = $('#bq', container).value; state.page = 1; draw(); };
+      $('#bq', container).onkeydown = e => { if (e.key === 'Enter') $('#bsearch', container).click(); };
+      $('#bprev', container).onclick = () => { state.page--; draw(); }; $('#bnext', container).onclick = () => { state.page++; draw(); };
+      $('#ball', container).onchange = e => { $$('.brow', container).forEach(c => c.checked = e.target.checked); $('#bdel', container).disabled = !e.target.checked; };
+      $$('.brow', container).forEach(c => c.onchange = () => { $('#bdel', container).disabled = !$$('.brow:checked', container).length; });
+      $('#bdel', container).onclick = async () => { const ids = $$('.brow:checked', container).map(c => c.value); if (!(await confirmBox(`${ids.length}건을 리스트에서 제거할까요?`))) return; await api('/blocked/bulk-delete', { method: 'POST', body: { ids } }); draw(); };
+      $$('[data-del]', container).forEach(b => b.onclick = async () => { if (!(await confirmBox('제거할까요?'))) return; await api('/blocked/' + b.dataset.del, { method: 'DELETE' }); draw(); });
+    };
+    await draw();
+  }
+
+  async function renderAdvertisers(container) {
+    let q = '';
+    const draw = async () => {
+      const rows = await api(`/advertisers?q=${encodeURIComponent(q)}`);
+      container.innerHTML = `
+        <div class="note">기광고주는 기존 거래 업체이므로 <b>뉴스레터 발송 대상</b>이며, 레퍼런스(신규 영업) 메일에서는 제외 옵션이 기본 적용됩니다. 뉴스레터를 받으려면 이메일이 등록되어 있어야 합니다.</div>
+        <div class="grid grid-3">
+          <div class="card"><div class="card-head"><h2>직접 추가</h2></div>
+            <form id="af"><label class="field"><span>업체명 *</span><input name="name" required></label><label class="field"><span>웹사이트</span><input name="website"></label><label class="field"><span>이메일 (뉴스레터 수신)</span><input name="email"></label><label class="field"><span>업종</span><select name="industry">${industryOpts()}</select></label><button class="btn btn-primary btn-block">추가</button></form></div>
+          <div class="card"><div class="card-head"><h2>엑셀로 추가</h2></div><div class="dropzone" id="dzAdv" data-text="업체명 · 웹사이트 · 이메일 · 업종 컬럼"></div><button class="btn btn-block mt" id="aUpload" disabled>업로드</button></div>
+          <div class="card"><div class="card-head"><h2>구글 시트 동기화</h2></div><p class="small muted">기광고주 시트에서 새 항목을 가져옵니다 (링크 공유 필요).</p><a class="small" href="https://docs.google.com/spreadsheets/d/1IXDtknQCj5jTI-w-KXAERbc4IovvvmHdZkQqEflrYkg/edit?gid=1256917528" target="_blank" rel="noopener">시트 열기 ↗</a><button class="btn btn-block mt" id="aSync">시트에서 가져오기</button><div class="small muted mt" id="aSyncMsg"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>기광고주 리스트 <span class="muted small">총 ${fmt(rows.length)}건 · 이메일 보유 ${fmt(rows.filter(r => r.email).length)}</span></h2><div class="inline"><input class="input" style="width:220px" id="aq" value="${esc(q)}" placeholder="검색"><button class="btn btn-sm" id="asearch">검색</button></div></div>
+          <div class="table-wrap"><table><thead><tr><th>업체명</th><th>웹사이트</th><th>이메일</th><th>업종</th><th>비고</th><th></th></tr></thead>
+          <tbody>${rows.length ? rows.map(r => `<tr><td><b>${esc(r.name)}</b></td><td class="small">${r.website ? `<a href="${esc(/^https?:/.test(r.website) ? r.website : 'https://' + r.website)}" target="_blank" rel="noopener">${esc(r.website)}</a>` : '-'}</td><td class="small">${r.email ? esc(r.email) : '<span class="muted">미등록</span>'}</td><td>${esc(r.industry || '-')}</td><td class="small muted">${esc(r.note || '')}</td><td class="inline"><button class="btn btn-xs" data-edit="${r.id}">수정</button><button class="btn btn-xs btn-danger" data-del="${r.id}">제거</button></td></tr>`).join('') : '<tr><td colspan="6" class="empty">없음</td></tr>'}</tbody></table></div>
+        </div>`;
+      $('#af', container).onsubmit = async (e) => { e.preventDefault(); try { await api('/advertisers', { method: 'POST', body: Object.fromEntries(new FormData(e.target).entries()) }); toast('추가했습니다.', 'ok'); draw(); } catch (err) { toast(err.message, 'bad'); } };
+      let file = null; fileDrop($('#dzAdv', container), f => { file = f; $('#aUpload', container).disabled = false; });
+      $('#aUpload', container).onclick = async () => { const fd = new FormData(); fd.append('file', file); try { const r = await api('/advertisers/import', { method: 'POST', body: fd }); toast(`${r.added}건 추가`, 'ok'); draw(); } catch (e) { toast(e.message, 'bad'); } };
+      $('#aSync', container).onclick = async () => { $('#aSyncMsg', container).textContent = '가져오는 중…'; try { const r = await api('/advertisers/sync-sheet', { method: 'POST', body: {} }); $('#aSyncMsg', container).textContent = `시트 ${fmt(r.fetched)}행 → 신규 ${fmt(r.added)}건`; draw(); } catch (e) { $('#aSyncMsg', container).textContent = e.message; } };
+      $('#asearch', container).onclick = () => { q = $('#aq', container).value; draw(); };
+      $('#aq', container).onkeydown = e => { if (e.key === 'Enter') $('#asearch', container).click(); };
+      $$('[data-del]', container).forEach(b => b.onclick = async () => { if (!(await confirmBox('제거할까요?'))) return; await api('/advertisers/' + b.dataset.del, { method: 'DELETE' }); draw(); });
+      $$('[data-edit]', container).forEach(b => b.onclick = () => {
+        const r = rows.find(x => x.id == b.dataset.edit);
+        const m = modal(`<div class="modal-head"><h3>기광고주 수정</h3><button class="btn btn-xs" data-close>닫기</button></div><form id="ef"><div class="form-row"><label class="field"><span>업체명</span><input name="name" value="${esc(r.name)}"></label><label class="field"><span>웹사이트</span><input name="website" value="${esc(r.website)}"></label><label class="field"><span>이메일</span><input name="email" value="${esc(r.email)}"></label><label class="field"><span>업종</span><select name="industry">${industryOpts(r.industry)}</select></label></div><label class="field"><span>비고</span><input name="note" value="${esc(r.note)}"></label><div class="modal-foot"><button class="btn" type="button" data-close>취소</button><button class="btn btn-primary">저장</button></div></form>`);
+        $('#ef', m.el).onsubmit = async (e) => { e.preventDefault(); await api('/advertisers/' + r.id, { method: 'PUT', body: Object.fromEntries(new FormData(e.target).entries()) }); m.close(); draw(); };
+      });
+    };
+    await draw();
+  }
+
+  async function renderCustomers(container) {
+    container.innerHTML = `
+      <div class="card">
+        <div class="card-head"><div><h2>업종별 고객 대량 등록</h2><div class="sub">업체명 · 이메일 · 전화번호 · 특이사항을 엑셀로 한 번에 등록합니다</div></div><a class="btn btn-sm" href="/api/templates/companies">템플릿 다운로드</a></div>
+        <div class="form-row" id="custCat"></div>
+        <div class="inline mb"><label class="check"><input type="checkbox" id="custAllSheets"> 모든 시트 읽기</label><label class="check"><input type="checkbox" id="custSheetInd"> 시트 이름을 업종으로 사용 (예: 시트명 "뷰티")</label></div>
+        <div class="dropzone" id="dzCust" data-text="엑셀 파일을 끌어다 놓거나 클릭 (.xlsx/.xls/.csv)"></div>
+        <div class="inline mt"><button class="btn btn-primary" id="custUpload" disabled>등록</button><span class="small muted" id="custMsg"></span></div>
+      </div>
+      <div id="custList"></div>`;
+    categorySelects($('#custCat', container));
+    let file = null; fileDrop($('#dzCust', container), f => { file = f; $('#custUpload', container).disabled = false; });
+    $('#custUpload', container).onclick = async () => {
+      const fd = new FormData(); fd.append('file', file);
+      fd.append('industry', $('#custCat [name=industry]', container).value); fd.append('category_mid', $('#custCat [name=category_mid]', container).value); fd.append('category_sub', $('#custCat [name=category_sub]', container).value);
+      fd.append('allSheets', $('#custAllSheets', container).checked ? '1' : '0'); fd.append('sheetAsIndustry', $('#custSheetInd', container).checked ? '1' : '0');
+      $('#custMsg', container).textContent = '등록 중…';
+      try { const r = await api('/companies/import', { method: 'POST', body: fd }); $('#custMsg', container).textContent = `파일 ${fmt(r.parsed)}행 → 신규 ${fmt(r.added)}건, 중복 ${fmt(r.duplicated)}건`; toast('등록 완료', 'ok'); renderCompanyList($('#custList', container)); } catch (e) { $('#custMsg', container).textContent = ''; toast(e.message, 'bad'); }
+    };
+    await renderCompanyList($('#custList', container));
+  }
+
+  async function renderManageReferences(container) {
+    container.innerHTML = `<div class="sub-nav" id="indNav"><a href="#" data-ind="" class="active">전체</a>${META.industries.map(i => `<a href="#" data-ind="${esc(i)}">${esc(i)}</a>`).join('')}</div><div id="refArea"></div>`;
+    const area = $('#refArea', container);
+    $$('[data-ind]', container).forEach(a => a.onclick = (e) => { e.preventDefault(); $$('[data-ind]', container).forEach(x => x.classList.toggle('active', x === a)); renderDocuments(area, 'reference', a.dataset.ind); });
+    await renderDocuments(area, 'reference', '');
+  }
+
+  async function renderInquiries(container) {
+    const state = { status: '', q: '' };
+    let lastLatest = null;
+    const draw = async (silent = false) => {
+      const d = await api(`/inquiries?status=${encodeURIComponent(state.status)}&q=${encodeURIComponent(state.q)}`);
+      if (lastLatest !== null && d.latestId > lastLatest) { toast('새 문의가 접수되었습니다!', 'ok'); try { if (Notification.permission === 'granted') new Notification('위플랫폼 - 새 문의 접수', { body: '고객 관리에서 확인해 주세요.' }); } catch { /* noop */ } }
+      lastLatest = d.latestId;
+      $('#inqBadge').hidden = !d.newCount;
+      container.innerHTML = `
+        <div class="note">고객 문의나 <b>무료 진단 신청</b>이 들어오면 이 화면에 실시간으로 표시됩니다 (10초마다 자동 갱신). 웹사이트 폼은 <code>POST /api/public/inquiry</code> (company, name, email, phone, industry, message, type=문의|진단신청)로 연동할 수 있습니다.</div>
+        <div class="grid grid-4 mb">
+          <div class="kpi"><div class="label">신규</div><div class="value" style="color:${d.newCount ? 'var(--bad)' : 'inherit'}">${fmt(d.newCount)}</div></div>
+          <div class="kpi"><div class="label">처리중</div><div class="value">${fmt(d.rows.filter(r => r.status === '처리중').length)}</div></div>
+          <div class="kpi"><div class="label">완료</div><div class="value">${fmt(d.rows.filter(r => r.status === '완료').length)}</div></div>
+          <div class="kpi"><div class="label">알림</div><div class="value" style="font-size:14px;margin-top:10px"><button class="btn btn-sm" id="notifBtn">브라우저 알림 켜기</button></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>문의 / 진단 신청 목록</h2><div class="inline"><select class="select" id="iStatus" style="width:120px"><option value="">전체 상태</option>${['신규', '처리중', '완료'].map(s => `<option ${state.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select><input class="input" id="iq" style="width:200px" placeholder="검색" value="${esc(state.q)}"><button class="btn btn-sm" id="isearch">검색</button><button class="btn btn-sm btn-primary" id="iAdd">문의 등록</button></div></div>
+          <div class="table-wrap"><table><thead><tr><th>접수일시</th><th>유형</th><th>업체</th><th>담당자</th><th>연락처</th><th>업종</th><th>내용</th><th>상태</th><th>담당</th><th></th></tr></thead>
+          <tbody>${d.rows.length ? d.rows.map(r => `<tr style="${r.status === '신규' ? 'background:#FFF8F8' : ''}"><td class="small">${dt(r.created_at)}</td><td>${tag(r.type, r.type === '진단신청' ? 'info' : '')}</td><td><b>${esc(r.company || '-')}</b></td><td>${esc(r.name || '-')}</td><td class="small">${esc(r.email)}<br>${esc(r.phone)}</td><td class="small">${esc(r.industry || '')}</td><td class="small"><span class="ellipsis" style="max-width:240px" title="${esc(r.message)}">${esc(r.message)}</span></td>
+            <td><select class="select" data-status="${r.id}" style="width:auto;padding:4px 6px">${['신규', '처리중', '완료'].map(s => `<option ${s === r.status ? 'selected' : ''}>${s}</option>`).join('')}</select></td><td class="small">${esc(r.assignee || '')}</td><td class="inline"><button class="btn btn-xs" data-edit="${r.id}">상세</button><button class="btn btn-xs btn-danger" data-del="${r.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="10" class="empty">접수된 문의가 없습니다.</td></tr>'}</tbody></table></div>
+        </div>`;
+      $('#notifBtn', container).onclick = () => { if (!('Notification' in window)) return toast('이 브라우저는 알림을 지원하지 않습니다.', 'bad'); Notification.requestPermission().then(p => toast(p === 'granted' ? '알림이 켜졌습니다.' : '알림이 거부되었습니다.')); };
+      $('#isearch', container).onclick = () => { state.status = $('#iStatus', container).value; state.q = $('#iq', container).value; draw(); };
+      $('#iStatus', container).onchange = () => $('#isearch', container).click();
+      $('#iq', container).onkeydown = e => { if (e.key === 'Enter') $('#isearch', container).click(); };
+      $$('[data-status]', container).forEach(s => s.onchange = async () => { await api('/inquiries/' + s.dataset.status, { method: 'PUT', body: { status: s.value } }); toast('상태 변경', 'ok'); draw(); });
+      $$('[data-del]', container).forEach(b => b.onclick = async () => { if (!(await confirmBox('삭제할까요?'))) return; await api('/inquiries/' + b.dataset.del, { method: 'DELETE' }); draw(); });
+      $('#iAdd', container).onclick = () => inquiryForm({}, draw);
+      $$('[data-edit]', container).forEach(b => b.onclick = () => inquiryForm(d.rows.find(x => x.id == b.dataset.edit), draw));
+    };
+    await draw();
+    pollTimer = setInterval(() => draw(true).catch(() => {}), 10000);
+  }
+
+  function inquiryForm(r = {}, done) {
+    const m = modal(`<div class="modal-head"><h3>${r.id ? '문의 상세' : '문의 등록'}</h3><button class="btn btn-xs" data-close>닫기</button></div><form id="if">
+      <div class="form-row"><label class="field"><span>유형</span><select name="type">${['문의', '진단신청', '회신'].map(t => `<option ${t === (r.type || '문의') ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label class="field"><span>상태</span><select name="status">${['신규', '처리중', '완료'].map(t => `<option ${t === (r.status || '신규') ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label class="field"><span>담당자(사내)</span><input name="assignee" value="${esc(r.assignee || '')}"></label></div>
+      <div class="form-row"><label class="field"><span>업체명</span><input name="company" value="${esc(r.company || '')}"></label><label class="field"><span>고객 담당자</span><input name="name" value="${esc(r.name || '')}"></label><label class="field"><span>업종</span><select name="industry">${industryOpts(r.industry || '')}</select></label></div>
+      <div class="form-row"><label class="field"><span>이메일</span><input name="email" value="${esc(r.email || '')}"></label><label class="field"><span>전화번호</span><input name="phone" value="${esc(r.phone || '')}"></label></div>
+      <label class="field"><span>문의 내용</span><textarea name="message">${esc(r.message || '')}</textarea></label>
+      <label class="field"><span>대응 메모</span><textarea name="memo" style="min-height:70px">${esc(r.memo || '')}</textarea></label>
+      ${r.id ? `<div class="small muted">접수 ${dt(r.created_at)} · 출처 ${esc(r.source)} · 수정 ${dt(r.updated_at)}</div>` : ''}
+      <div class="modal-foot"><button class="btn" type="button" data-close>취소</button><button class="btn btn-primary">저장</button></div></form>`);
+    $('#if', m.el).onsubmit = async (e) => { e.preventDefault(); const body = Object.fromEntries(new FormData(e.target).entries()); try { if (r.id) await api('/inquiries/' + r.id, { method: 'PUT', body }); else await api('/inquiries', { method: 'POST', body }); m.close(); toast('저장했습니다.', 'ok'); done && done(); } catch (err) { toast(err.message, 'bad'); } };
+  }
+
+  // ---------- 초기화 ----------
+  async function init() {
+    try { META = await api('/meta'); } catch { return; }
+    const pill = $('#smtpPill');
+    pill.textContent = META.smtp.configured ? `SMTP ${META.smtp.user}` : 'SMTP 미설정';
+    pill.classList.add(META.smtp.configured ? 'ok' : 'bad');
+    api('/inquiries?status=신규').then(d => { $('#inqBadge').hidden = !d.newCount; }).catch(() => {});
+    $('#logoutBtn').onclick = async () => { await api('/logout', { method: 'POST' }); location.href = '/login.html'; };
+    $('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');
+    window.addEventListener('hashchange', navigate);
+    navigate();
+  }
+  init();
+})();
