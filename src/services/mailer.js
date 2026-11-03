@@ -1,23 +1,32 @@
 // hiworks SMTP 발송 (nodemailer)
 const nodemailer = require('nodemailer');
 const path = require('path');
-const { db, UPLOAD_DIR, blockedSets, isBlocked, normalizeEmail } = require('../db');
+const { db, UPLOAD_DIR, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
 
-const SMTP = {
-  host: process.env.SMTP_HOST || 'smtps.hiworks.com',
-  port: Number(process.env.SMTP_PORT || 465),
-  secure: String(process.env.SMTP_SECURE || 'true') === 'true',
-  user: process.env.SMTP_USER || '',
-  pass: process.env.SMTP_PASS || '',
-  fromName: process.env.MAIL_FROM_NAME || '위플랫폼',
-  from: process.env.MAIL_FROM || process.env.SMTP_USER || '',
-  interval: Number(process.env.MAIL_SEND_INTERVAL_MS || 1500),
-};
+// SMTP 설정: 관리 > API 관리(DB) 우선, 없으면 환경변수
+function smtpConfig() {
+  const user = getConfig('SMTP_USER');
+  return {
+    host: getConfig('SMTP_HOST') || 'smtps.hiworks.com',
+    port: Number(getConfig('SMTP_PORT') || 465),
+    secure: String(getConfig('SMTP_SECURE') || 'true') === 'true',
+    user,
+    pass: getConfig('SMTP_PASS'),
+    fromName: getConfig('MAIL_FROM_NAME') || '위플랫폼',
+    from: getConfig('MAIL_FROM') || user,
+    interval: Number(getConfig('MAIL_SEND_INTERVAL_MS') || 1500),
+  };
+}
 
 let transporter = null;
+let transporterKey = '';
 function getTransporter() {
-  if (!SMTP.user || !SMTP.pass) throw new Error('SMTP 계정(SMTP_USER/SMTP_PASS)이 설정되지 않았습니다.');
-  if (!transporter) {
+  const SMTP = smtpConfig();
+  if (!SMTP.user || !SMTP.pass) throw new Error('SMTP 계정이 설정되지 않았습니다. 관리 > API 관리에서 SMTP 계정/비밀번호를 등록해 주세요.');
+  const key = JSON.stringify([SMTP.host, SMTP.port, SMTP.secure, SMTP.user, SMTP.pass]);
+  if (!transporter || key !== transporterKey) {
+    if (transporter) { try { transporter.close(); } catch { /* noop */ } }
+    transporterKey = key;
     transporter = nodemailer.createTransport({
       host: SMTP.host, port: SMTP.port, secure: SMTP.secure,
       auth: { user: SMTP.user, pass: SMTP.pass },
@@ -29,7 +38,8 @@ function getTransporter() {
 }
 
 function smtpStatus() {
-  return { host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, configured: !!(SMTP.user && SMTP.pass) };
+  const SMTP = smtpConfig();
+  return { host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval, configured: !!(SMTP.user && SMTP.pass) };
 }
 
 async function verifySmtp() {
@@ -107,6 +117,7 @@ async function runCampaign(cid) {
   let doc = null;
   if (camp.document_id) doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(camp.document_id);
   db.prepare("UPDATE campaigns SET status = 'sending' WHERE id = ?").run(cid);
+  const SMTP = smtpConfig();
   let t;
   try { t = getTransporter(); }
   catch (e) {
@@ -143,6 +154,7 @@ async function runCampaign(cid) {
 
 async function sendTestMail({ to, subject, body, document, senderName }) {
   const t = getTransporter();
+  const SMTP = smtpConfig();
   const vars = { '업체명': '테스트업체', '회사명': '테스트업체', '업종': '테스트', '발송자': senderName || SMTP.fromName };
   await t.sendMail({
     from: `"${senderName || SMTP.fromName}" <${SMTP.from}>`,
@@ -153,4 +165,4 @@ async function sendTestMail({ to, subject, body, document, senderName }) {
   });
 }
 
-module.exports = { smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, SMTP };
+module.exports = { smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig };

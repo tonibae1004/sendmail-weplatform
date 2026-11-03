@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const multer = require('multer');
-const { db, UPLOAD_DIR, normalizeDomain, normalizeEmail, splitEmails, blockedSets, isBlocked } = require('../db');
+const { db, UPLOAD_DIR, normalizeDomain, normalizeEmail, splitEmails, blockedSets, isBlocked, getSetting, setSetting, deleteSetting, getConfig } = require('../db');
 const { INDUSTRIES, PLATFORMS, CATEGORY_TREE } = require('../categories');
 const { parseWorkbook, toWorkbookBuffer } = require('../services/excel');
 const { fetchSheetCsv } = require('../services/sheets');
@@ -422,7 +422,7 @@ function importBlockedRows(items) {
   return added;
 }
 router.post('/blocked/sync-sheet', wrap(async (req, res) => {
-  const url = req.body.url || process.env.BLOCKED_SHEET_CSV;
+  const url = req.body.url || getConfig('BLOCKED_SHEET_CSV');
   const rows = await fetchSheetCsv(url);
   // 헤더: 업체명 | 사이트주소(연락처 혼합) | 등록일
   const items = [];
@@ -480,7 +480,7 @@ router.post('/advertisers/import', memUpload.single('file'), wrap(async (req, re
   res.json({ parsed: rows.length, added });
 }));
 router.post('/advertisers/sync-sheet', wrap(async (req, res) => {
-  const url = req.body.url || process.env.ADVERTISER_SHEET_CSV;
+  const url = req.body.url || getConfig('ADVERTISER_SHEET_CSV');
   const rows = await fetchSheetCsv(url);
   const items = [];
   for (const r of rows) {
@@ -526,6 +526,59 @@ router.put('/inquiries/:id', (req, res) => {
   res.json({ ok: true });
 });
 router.delete('/inquiries/:id', (req, res) => { db.prepare('DELETE FROM inquiries WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
+
+// ---------- 관리: API / 연동 설정 ----------
+const SETTING_FIELDS = [
+  { key: 'NAVER_CLIENT_ID', group: 'naver', label: '네이버 Client ID', secret: false },
+  { key: 'NAVER_CLIENT_SECRET', group: 'naver', label: '네이버 Client Secret', secret: true },
+  { key: 'SMTP_HOST', group: 'smtp', label: 'SMTP 호스트', secret: false, def: 'smtps.hiworks.com' },
+  { key: 'SMTP_PORT', group: 'smtp', label: 'SMTP 포트', secret: false, def: '465' },
+  { key: 'SMTP_SECURE', group: 'smtp', label: 'SSL/TLS 사용 (true/false)', secret: false, def: 'true' },
+  { key: 'SMTP_USER', group: 'smtp', label: 'SMTP 아이디 (메일 주소)', secret: false },
+  { key: 'SMTP_PASS', group: 'smtp', label: 'SMTP 비밀번호', secret: true },
+  { key: 'MAIL_FROM', group: 'smtp', label: '공식 발송 메일 주소', secret: false },
+  { key: 'MAIL_FROM_NAME', group: 'smtp', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
+  { key: 'MAIL_SEND_INTERVAL_MS', group: 'smtp', label: '메일 간 발송 간격 (ms)', secret: false, def: '1500' },
+  { key: 'BLOCKED_SHEET_CSV', group: 'sheets', label: '영업정지 리스트 시트 CSV URL', secret: false },
+  { key: 'ADVERTISER_SHEET_CSV', group: 'sheets', label: '기광고주 시트 CSV URL', secret: false },
+];
+const MASK = '********';
+function maskValue(v) { if (!v) return ''; return v.length > 4 ? MASK + v.slice(-4) : MASK; }
+
+router.get('/settings', (req, res) => {
+  const out = SETTING_FIELDS.map(f => {
+    const dbv = getSetting(f.key);
+    const envv = process.env[f.key] || '';
+    const effective = (dbv !== null && dbv !== '') ? dbv : envv;
+    const source = (dbv !== null && dbv !== '') ? 'db' : (envv ? 'env' : 'none');
+    return { ...f, value: f.secret ? maskValue(effective) : effective, set: !!effective, source };
+  });
+  res.json({ fields: out, mask: MASK, smtp: mailer.smtpStatus() });
+});
+
+router.put('/settings', (req, res) => {
+  const b = req.body || {};
+  const saved = [];
+  for (const f of SETTING_FIELDS) {
+    if (!(f.key in b)) continue;
+    const v = String(b[f.key] ?? '').trim();
+    if (f.secret && v.startsWith(MASK)) continue;     // 마스킹된 값 그대로 = 변경 없음
+    if (v === '') deleteSetting(f.key); else setSetting(f.key, v);
+    saved.push(f.key);
+  }
+  res.json({ ok: true, saved });
+});
+
+router.post('/settings/test-naver', wrap(async (req, res) => {
+  const items = await collectors.naverShopping(req.body.keyword || '화장품', 100);
+  res.json({ ok: true, found: items.length, sample: items.slice(0, 5).map(i => ({ name: i.name, website: i.website })) });
+}));
+
+router.post('/settings/test-sheet', wrap(async (req, res) => {
+  const which = req.body.which === 'advertisers' ? 'ADVERTISER_SHEET_CSV' : 'BLOCKED_SHEET_CSV';
+  const rows = await fetchSheetCsv(req.body.url || getConfig(which));
+  res.json({ ok: true, rows: rows.length, header: rows[0] || [] });
+}));
 
 // ---------- 백업 / 복원 ----------
 router.get('/backup', (req, res) => {

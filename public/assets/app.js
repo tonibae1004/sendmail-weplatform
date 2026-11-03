@@ -182,7 +182,7 @@
             <div class="inline"><button class="btn btn-primary" id="runCollect">수집 시작</button><span class="small muted" id="smtpNaverHint"></span></div>
           </div>
         </div>
-        <div class="note">네이버는 네이버 검색 API(쇼핑)로 판매처명·링크를 수집합니다 (환경변수 NAVER_CLIENT_ID / NAVER_CLIENT_SECRET 필요). 그 외 플랫폼은 검색 페이지에서 판매자/브랜드 링크를 추출하며, 봇 차단 시 결과가 없을 수 있습니다. 이 경우 <b>엑셀 업로드</b>로 카테고리별 DB를 추가해 주세요.</div>
+        <div class="note">네이버는 네이버 검색 API(쇼핑)로 판매처명·링크를 수집합니다 (<a href="#/manage/api">관리 › API 관리</a>에서 키 등록). 그 외 플랫폼은 검색 페이지에서 판매자/브랜드 링크를 추출하며, 봇 차단 시 결과가 없을 수 있습니다. 이 경우 <b>엑셀 업로드</b>로 카테고리별 DB를 추가해 주세요.</div>
         <div class="card">
           <div class="card-head"><h2>수집 작업 현황</h2><button class="btn btn-sm" id="refreshJobs">새로고침</button></div>
           <div id="jobs"></div>
@@ -394,7 +394,7 @@
     const docs = await api(`/documents?kind=${kind}`);
     const isNews = kind === 'newsletter';
     container.innerHTML = `
-      ${!META.smtp.configured ? '<div class="note warn">SMTP 계정이 설정되지 않았습니다. 환경변수 SMTP_USER / SMTP_PASS를 확인해 주세요.</div>' : ''}
+      ${!META.smtp.configured ? '<div class="note warn">SMTP 계정이 설정되지 않았습니다. <a href="#/manage/api">관리 › API 관리</a>에서 SMTP 계정을 등록해 주세요.</div>' : ''}
       <div class="grid grid-2">
         <div>
           <div class="card">
@@ -522,7 +522,7 @@
   // 5. 관리
   // =====================================================================
   routes.manage = async (sub = 'blocked') => {
-    const titles = { blocked: '영업정지 리스트', advertisers: '기광고주', customers: '업종별 고객 등록', references: '업종별 레퍼런스 등록', inquiries: '고객 관리' };
+    const titles = { blocked: '영업정지 리스트', advertisers: '기광고주', customers: '업종별 고객 등록', references: '업종별 레퍼런스 등록', inquiries: '고객 관리', api: 'API 관리' };
     $('#pageTitle').textContent = '관리 · ' + (titles[sub] || '');
     const c = $('#content');
     if (sub === 'blocked') return renderBlocked(c);
@@ -530,8 +530,48 @@
     if (sub === 'customers') return renderCustomers(c);
     if (sub === 'references') return renderManageReferences(c);
     if (sub === 'inquiries') return renderInquiries(c);
+    if (sub === 'api') return renderApiSettings(c);
     return renderBlocked(c);
   };
+
+  // API / 연동 설정
+  async function renderApiSettings(container) {
+    const draw = async () => {
+      const d = await api('/settings');
+      const groups = [
+        { id: 'naver', title: '네이버 검색 API', sub: 'DB수집 > 네이버 플랫폼 수집에 사용 (네이버 개발자센터 > 애플리케이션 > 검색 API)', test: { id: 'testNaver', label: '네이버 API 테스트' } },
+        { id: 'smtp', title: 'hiworks SMTP (메일 발송)', sub: '레퍼런스 · 뉴스레터 발송 계정', test: { id: 'testSmtp', label: 'SMTP 연결 테스트' } },
+        { id: 'sheets', title: '구글 시트 연동', sub: '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', test: { id: 'testSheet', label: '시트 연결 테스트' } },
+      ];
+      const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', 'bad');
+      container.innerHTML = `
+        <div class="note">여기서 저장한 값은 환경변수보다 <b>우선</b> 적용되며 서버 재시작 없이 바로 반영됩니다. 비워 두면 Render 환경변수 값으로 돌아갑니다. 비밀 값은 마스킹되어 표시되며, 바꾸려면 새 값을 입력하세요.<br>
+        <span class="small muted">Render free 플랜은 재배포 시 DB가 초기화되어 화면 설정도 사라집니다. 장기 보관이 필요한 값은 Render 대시보드의 Environment에도 함께 등록해 두세요.</span></div>
+        <form id="setForm">${groups.map(g => `
+          <div class="card">
+            <div class="card-head"><div><h2>${g.title}</h2><div class="sub">${g.sub}</div></div><div class="inline"><button type="button" class="btn btn-sm" id="${g.test.id}">${g.test.label}</button><span class="small" id="${g.test.id}Msg"></span></div></div>
+            <div class="form-row">${d.fields.filter(f => f.group === g.id).map(f => `
+              <label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><input name="${f.key}" value="${esc(f.value)}" placeholder="${esc(f.def || '')}" ${f.secret ? 'autocomplete="new-password"' : ''}><span class="help mono">${f.key}</span></label>`).join('')}</div>
+          </div>`).join('')}
+          <div class="inline"><button class="btn btn-primary" type="submit">설정 저장</button><span class="small muted" id="setMsg"></span></div>
+        </form>`;
+      $('#setForm', container).onsubmit = async (e) => {
+        e.preventDefault();
+        const body = Object.fromEntries(new FormData(e.target).entries());
+        try { const r = await api('/settings', { method: 'PUT', body }); toast(`저장했습니다 (${r.saved.length}개 항목)`, 'ok'); META = await api('/meta'); draw(); } catch (err) { toast(err.message, 'bad'); }
+      };
+      const runTest = async (btnId, fn) => {
+        const btn = $('#' + btnId, container), msg = $('#' + btnId + 'Msg', container);
+        btn.disabled = true; msg.textContent = '확인 중…'; msg.style.color = '';
+        try { msg.textContent = await fn(); msg.style.color = 'var(--ok)'; } catch (err) { msg.textContent = '실패: ' + err.message; msg.style.color = 'var(--bad)'; }
+        btn.disabled = false;
+      };
+      $('#testNaver', container).onclick = () => runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(s => s.name).join(', ')})`; });
+      $('#testSmtp', container).onclick = () => runTest('testSmtp', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return '연결·인증 성공'; });
+      $('#testSheet', container).onclick = () => runTest('testSheet', async () => { const a = await api('/settings/test-sheet', { method: 'POST', body: { which: 'blocked' } }); const b = await api('/settings/test-sheet', { method: 'POST', body: { which: 'advertisers' } }); return `영업정지 시트 ${fmt(a.rows)}행 · 기광고주 시트 ${fmt(b.rows)}행 읽기 성공`; });
+    };
+    await draw();
+  }
 
   async function renderBlocked(container) {
     const state = { q: '', page: 1, size: 100 };

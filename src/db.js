@@ -165,6 +165,13 @@ function getSetting(key, def = null) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value : def;
 }
+// 설정값: DB(settings) 우선, 없으면 환경변수
+function getConfig(key, envKey = key) {
+  const v = getSetting(key);
+  if (v !== null && v !== undefined && String(v) !== '') return String(v);
+  return process.env[envKey] || '';
+}
+function deleteSetting(key) { db.prepare('DELETE FROM settings WHERE key = ?').run(key); }
 function setSetting(key, value) {
   db.prepare('INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
 }
@@ -201,4 +208,4 @@ function isBlocked(sets, { name, website, email }) {
   return null;
 }
 
-module.exports = { db, DATA_DIR, UPLOAD_DIR, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, blockedSets, isBlocked };
+module.exports = { db, DATA_DIR, UPLOAD_DIR, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, getConfig, deleteSetting, blockedSets, isBlocked };

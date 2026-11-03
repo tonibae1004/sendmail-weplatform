@@ -1,7 +1,7 @@
 // 플랫폼/카테고리별 온라인 셀러 수집
 //  - 네이버: 네이버 검색 API(쇼핑)로 판매처(mallName)와 링크 수집 (NAVER_CLIENT_ID/SECRET 필요)
 //  - 기타 플랫폼: 플랫폼 검색 페이지를 조회해 판매자/브랜드명과 링크를 추출 (플랫폼 봇 차단 시 안내 메시지 반환)
-const { db, normalizeDomain } = require('../db');
+const { db, normalizeDomain, getConfig } = require('../db');
 const { PLATFORMS } = require('../categories');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
@@ -16,8 +16,8 @@ function dedupeByName(items) {
 }
 
 async function naverShopping(keyword, limit = 100) {
-  const id = process.env.NAVER_CLIENT_ID, secret = process.env.NAVER_CLIENT_SECRET;
-  if (!id || !secret) throw new Error('네이버 API 키(NAVER_CLIENT_ID / NAVER_CLIENT_SECRET)가 설정되지 않았습니다. 환경변수에 등록 후 다시 시도해 주세요.');
+  const id = getConfig('NAVER_CLIENT_ID'), secret = getConfig('NAVER_CLIENT_SECRET');
+  if (!id || !secret) throw new Error('네이버 API 키가 설정되지 않았습니다. 관리 > API 관리에서 Client ID / Secret을 등록해 주세요.');
   const items = [];
   for (let start = 1; start <= Math.min(limit, 1000) && items.length < limit; start += 100) {
     const url = `https://openapi.naver.com/v1/search/shop.json?query=${encodeURIComponent(keyword)}&display=100&start=${start}&sort=sim`;
@@ -97,4 +97,4 @@ async function runJob(jobId) {
   }
 }
 
-module.exports = { runJob };
+module.exports = { runJob, naverShopping };
