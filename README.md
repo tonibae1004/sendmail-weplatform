@@ -34,8 +34,8 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 3. 생성 중 `ADMIN_PASSWORD`, `SMTP_PASS`(hiworks 비밀번호), 필요 시 `NAVER_CLIENT_ID/SECRET` 값을 입력합니다.
 4. 배포가 끝나면 `https://weplatform-sales.onrender.com` 형태의 URL로 접속할 수 있습니다.
 
-- **항상 접속** 되려면 `starter` 플랜 이상이어야 합니다 (free 플랜은 15분 미접속 시 절전되어 첫 접속이 느리고, 디스크가 없어 재배포 시 업로드 파일/DB가 초기화됩니다).
-- free 플랜으로 쓰려면 `render.yaml`의 `disk` 블록을 지우고 `plan: free`로 바꾸세요. 이 경우 관리 → 백업으로 주기적으로 JSON 백업을 받아두는 것을 권장합니다.
+- 현재 `render.yaml`은 **free 플랜**입니다. 15분 미접속 시 절전되어 첫 접속이 느리고, 재배포 시 업로드 파일/DB가 초기화됩니다(영업금지·기광고주 시드는 자동 재적재). 관리 → 백업으로 주기적으로 JSON 백업을 받아두세요.
+- **항상 접속** 되려면 결제 카드를 등록한 뒤 `plan: starter`로 바꾸고 `disk` 블록 주석을 해제하고 `DATA_DIR`을 `/var/data`로 바꿔 푸시하면 됩니다.
 
 ## 환경변수
 

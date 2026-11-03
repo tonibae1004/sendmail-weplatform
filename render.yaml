@@ -5,20 +5,21 @@ services:
     name: weplatform-sales
     runtime: node
     region: singapore
-    plan: starter            # 항상 켜져 있어야 하므로 starter 이상 권장 (free는 15분 미접속 시 절전)
+    plan: free               # free: 15분 미접속 시 절전, 재배포 시 업로드 파일·DB 초기화
+                             # 항상 켜두려면 plan: starter 로 바꾸고 아래 disk 블록의 주석을 해제하세요 (결제 카드 필요)
+    # disk:
+    #   name: weplatform-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
     buildCommand: npm ci
     startCommand: node server.js
     healthCheckPath: /healthz
     autoDeploy: true
-    disk:                    # 업로드 파일·DB 영구 보관 (free 플랜에서는 disk 블록을 삭제하세요)
-      name: weplatform-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: NODE_VERSION
         value: "26"
       - key: DATA_DIR
-        value: /var/data
+        value: ./data          # starter + disk 사용 시 /var/data 로 변경
       - key: SESSION_SECRET
         generateValue: true
       - key: ADMIN_ID
