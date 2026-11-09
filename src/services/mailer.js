@@ -48,8 +48,8 @@ function explainSmtpError(e) {
   const code = e && (e.responseCode || e.code);
   if (/535|authentication failed|Access denied|Invalid login/i.test(msg)) {
     return '인증 실패(535): 서버 연결은 정상이지만 hiworks가 아이디/비밀번호를 거부했습니다. '
-      + '① 비밀번호가 하이웍스 웹메일 로그인 비밀번호와 같은지 ② 하이웍스 메일 환경설정 > 외부 메일(POP3/SMTP) 사용이 "사용"으로 켜져 있는지 '
-      + '③ 2단계 인증을 쓰는 계정이면 앱 비밀번호를 발급해 입력했는지 확인해 주세요. (서버 응답: ' + msg.replace(/s+/g, ' ').slice(0, 160) + ')';
+      + '① 하이웍스 메일 > 환경설정 > 기본 설정 > POP3/SMTP 설정이 "사용"인지 ② 허용 국가 설정에 싱가포르(Render 서버 위치)가 포함되는지 '
+      + '③ 메일 전용 비밀번호를 만든 계정이면 로그인 비밀번호 대신 전용 비밀번호를 입력했는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
   if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || /timed? ?out|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg)) {
     return '서버 연결 실패: 호스트/포트(smtps.hiworks.com, 465, SSL 사용)를 확인해 주세요. (' + msg.slice(0, 120) + ')';
@@ -166,7 +166,7 @@ async function runCampaign(cid) {
       db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
       db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
       // 인증 실패는 모든 수신자에게 동일하게 실패하므로 캠페인을 중단하고 남은 건은 대기 상태로 둠
-      if (/인증 실패(535)/.test(reason)) {
+      if (/인증 실패\(535\)/.test(reason)) {
         db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(reason.slice(0, 500), cid);
         running.delete(cid);
         return;
