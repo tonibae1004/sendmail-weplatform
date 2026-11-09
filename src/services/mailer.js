@@ -42,9 +42,28 @@ function smtpStatus() {
   return { host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval, configured: !!(SMTP.user && SMTP.pass) };
 }
 
+// SMTP 오류를 담당자가 조치할 수 있는 문구로 변환
+function explainSmtpError(e) {
+  const msg = String((e && e.message) || e);
+  const code = e && (e.responseCode || e.code);
+  if (/535|authentication failed|Access denied|Invalid login/i.test(msg)) {
+    return '인증 실패(535): 서버 연결은 정상이지만 hiworks가 아이디/비밀번호를 거부했습니다. '
+      + '① 비밀번호가 하이웍스 웹메일 로그인 비밀번호와 같은지 ② 하이웍스 메일 환경설정 > 외부 메일(POP3/SMTP) 사용이 "사용"으로 켜져 있는지 '
+      + '③ 2단계 인증을 쓰는 계정이면 앱 비밀번호를 발급해 입력했는지 확인해 주세요. (서버 응답: ' + msg.replace(/s+/g, ' ').slice(0, 160) + ')';
+  }
+  if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || /timed? ?out|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg)) {
+    return '서버 연결 실패: 호스트/포트(smtps.hiworks.com, 465, SSL 사용)를 확인해 주세요. (' + msg.slice(0, 120) + ')';
+  }
+  if (/wrong version number|SSL|TLS/i.test(msg)) {
+    return 'SSL/TLS 설정 불일치: 465 포트는 SSL/TLS 사용을 true, 587 포트는 false로 맞춰 주세요. (' + msg.slice(0, 120) + ')';
+  }
+  return msg;
+}
+
 async function verifySmtp() {
   const t = getTransporter();
-  await t.verify();
+  try { await t.verify(); }
+  catch (e) { throw new Error(explainSmtpError(e)); }
   return true;
 }
 
@@ -143,8 +162,15 @@ async function runCampaign(cid) {
       db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime') WHERE id = ?").run(s.id);
       db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
     } catch (e) {
-      db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(String(e.message || e).slice(0, 500), s.id);
+      const reason = explainSmtpError(e);
+      db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
       db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
+      // 인증 실패는 모든 수신자에게 동일하게 실패하므로 캠페인을 중단하고 남은 건은 대기 상태로 둠
+      if (/인증 실패(535)/.test(reason)) {
+        db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(reason.slice(0, 500), cid);
+        running.delete(cid);
+        return;
+      }
     }
     await new Promise(r => setTimeout(r, SMTP.interval));
   }
@@ -156,6 +182,10 @@ async function sendTestMail({ to, subject, body, document, senderName }) {
   const t = getTransporter();
   const SMTP = smtpConfig();
   const vars = { '업체명': '테스트업체', '회사명': '테스트업체', '업종': '테스트', '발송자': senderName || SMTP.fromName };
+  try { await sendTestMailInner(t, SMTP, vars, { to, subject, body, document, senderName }); }
+  catch (e) { throw new Error(explainSmtpError(e)); }
+}
+async function sendTestMailInner(t, SMTP, vars, { to, subject, body, document, senderName }) {
   await t.sendMail({
     from: `"${senderName || SMTP.fromName}" <${SMTP.from}>`,
     to,
@@ -165,4 +195,4 @@ async function sendTestMail({ to, subject, body, document, senderName }) {
   });
 }
 
-module.exports = { smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig };
+module.exports = { smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig, explainSmtpError };

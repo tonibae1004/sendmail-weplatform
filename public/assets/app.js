@@ -540,7 +540,16 @@
       const d = await api('/settings');
       const groups = [
         { id: 'naver', title: '네이버 검색 API', sub: 'DB수집 > 네이버 플랫폼 수집에 사용 (네이버 개발자센터 > 애플리케이션 > 검색 API)', test: { id: 'testNaver', label: '네이버 API 테스트' } },
-        { id: 'smtp', title: 'hiworks SMTP (메일 발송)', sub: '레퍼런스 · 뉴스레터 발송 계정', test: { id: 'testSmtp', label: 'SMTP 연결 테스트' } },
+        { id: 'smtp', title: 'hiworks SMTP (메일 발송)', sub: '레퍼런스 · 뉴스레터 발송 계정', test: { id: 'testSmtp', label: 'SMTP 연결 테스트' }, help: `
+          <div class="note warn" style="margin-top:12px">
+            <b>hiworks 연결이 "인증 실패(535)"로 실패할 때 확인 순서</b> (서버 주소·포트는 정상이고 하이웍스가 계정을 거부하는 상태)
+            <ol style="margin:6px 0 0 18px;padding:0;line-height:1.8">
+              <li>하이웍스 웹메일 로그인 → <b>메일 › 환경설정 › 기본 설정 › POP3/SMTP 설정</b>을 <b>사용</b>으로 변경 (계정 생성 시 기본값은 "사용 안함").</li>
+              <li>같은 화면의 <b>허용 국가 설정</b>에 <b>싱가포르</b>를 추가하거나 "모든 국가 허용"으로 설정 — 이 사이트는 Render 싱가포르 서버에서 메일을 보냅니다.</li>
+              <li><b>메일 전용 비밀번호</b>를 만든 계정이면 로그인 비밀번호 대신 그 전용 비밀번호를 SMTP 비밀번호에 입력해야 합니다. (2단계 인증 사용 시에도 전용 비밀번호 필요)</li>
+              <li>SMTP 아이디는 <b>전체 메일 주소</b>(contact@weplatform.kr), 호스트 smtps.hiworks.com, 포트 465, SSL/TLS true.</li>
+            </ol>
+          </div>` },
         { id: 'sheets', title: '구글 시트 연동', sub: '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', test: { id: 'testSheet', label: '시트 연결 테스트' } },
       ];
       const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', 'bad');
@@ -550,6 +559,7 @@
         <form id="setForm">${groups.map(g => `
           <div class="card">
             <div class="card-head"><div><h2>${g.title}</h2><div class="sub">${g.sub}</div></div><div class="inline"><button type="button" class="btn btn-sm" id="${g.test.id}">${g.test.label}</button><span class="small" id="${g.test.id}Msg"></span></div></div>
+            ${g.help || ''}
             <div class="form-row">${d.fields.filter(f => f.group === g.id).map(f => `
               <label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><input name="${f.key}" value="${esc(f.value)}" placeholder="${esc(f.def || '')}" ${f.secret ? 'autocomplete="new-password"' : ''}><span class="help mono">${f.key}</span></label>`).join('')}</div>
           </div>`).join('')}
