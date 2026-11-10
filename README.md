@@ -66,7 +66,7 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 
 ## 발송 중계 서버 (Cloudflare Worker)
 
-`relay/` 폴더의 Worker는 사이트가 HTTPS로 넘긴 메일을 `smtps.hiworks.com:465`로 대신 전달합니다. Cloudflare 무료 플랜으로 충분합니다.
+`relay/` 폴더의 Worker는 사이트가 HTTPS로 넘긴 메일을 `smtps.hiworks.com:465`로 대신 전달하고, 받은편지함(POP3)도 대신 읽어 줍니다. Cloudflare 무료 플랜으로 충분합니다.
 
 1. Cloudflare 계정을 만들고 `cd relay` 후 `npx wrangler login` (브라우저 인증).
 2. `npx wrangler deploy` → 출력된 `https://weplatform-mail-relay.<계정>.workers.dev` 주소를 확인.
@@ -75,5 +75,6 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 
 - Worker는 `ALLOWED_HOSTS`(기본 hiworks)에 있는 서버로만 접속하고, 비밀키가 맞는 요청만 처리합니다.
 - 하이웍스 계정·비밀번호는 Worker에 저장하지 않고 요청마다 HTTPS로 전달합니다.
-- 하이웍스에 허용 국가 설정이 있으면 "모든 국가 허용"이어야 합니다 (Cloudflare의 해외 IP로 접속).
+- 하이웍스 메일 서버는 해외 IP의 접속을 받지 않습니다. 그래서 `wrangler.toml`의 `[placement] region = "aws:ap-northeast-2"`로 Worker를 서울 리전에서 실행합니다 (이 설정이 없으면 연결 시간 초과).
+- 수신(POP3, `pop3s.hiworks.com:995`)도 같은 Worker를 거칩니다: `/pop3/verify`, `/pop3/uidl`, `/pop3/top`.
 - 첨부 포함 메일 한 통의 최대 크기는 40MB입니다.

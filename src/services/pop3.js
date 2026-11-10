@@ -91,10 +91,77 @@ class Pop3 {
     return Buffer.from(body.toString('binary').replace(/(^|\r\n)\.\./g, '$1.'), 'binary');
   }
 
+  // 여러 통을 한 번에: [{n, uidl}] → Map(uidl → Buffer)
+  async topMany(list, lines = 200) {
+    const out = new Map();
+    for (const m of list) out.set(m.uidl, await this.top(m.n, lines));
+    return out;
+  }
+
   async quit() {
     try { await this.cmd('QUIT'); } catch { /* noop */ }
     try { this.socket.end(); } catch { /* noop */ }
   }
 }
 
-module.exports = { Pop3 };
+// 중계 서버(Cloudflare Worker) 경유 POP3 — Pop3와 같은 메서드 모양
+// 하이웍스는 해외 IP 접속을 받지 않으므로 해외 서버(Render)에서는 이 경로로 받은편지함을 읽는다.
+class RelayPop3 {
+  constructor({ host, port = 995, relayUrl, relaySecret }) {
+    this.host = host; this.port = Number(port);
+    this.relayUrl = String(relayUrl).replace(/\/+$/, ''); this.relaySecret = relaySecret;
+    this.error = null; this.socket = null;
+  }
+
+  async connect() { /* 요청마다 Worker가 접속 */ }
+  async login(user, pass) { this.user = user; this.pass = pass; }
+
+  async call(pathname, body) {
+    const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
+    let res;
+    try {
+      res = await fetch(this.relayUrl + pathname, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + this.relaySecret,
+          'X-Pop3-Host': this.host, 'X-Pop3-Port': String(this.port),
+          'X-Pop3-User': b64(this.user), 'X-Pop3-Pass': b64(this.pass),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(120000),
+      });
+    } catch (e) {
+      const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e.cause && e.cause.message) || e.message));
+      err.relay = 'unreachable';
+      this.error = err;
+      throw err;
+    }
+    let data = {};
+    try { data = await res.json(); } catch { /* JSON이 아닌 응답 */ }
+    if (res.ok && data.ok) return data;
+    const err = new Error(data.error || `중계 서버 오류 (HTTP ${res.status})`);
+    err.relay = res.status === 401 ? 'secret' : (data.stage || 'http');
+    this.error = err;
+    throw err;
+  }
+
+  async stat() { const d = await this.call('/pop3/verify'); return { count: d.count, size: d.size }; }
+  async uidl() { return (await this.call('/pop3/uidl')).list; }
+
+  async topMany(list, lines = 200) {
+    const out = new Map();
+    for (let i = 0; i < list.length; i += 20) {
+      const d = await this.call('/pop3/top', { uidls: list.slice(i, i + 20).map((m) => m.uidl), lines });
+      for (const m of d.messages || []) {
+        const raw = Buffer.from(m.raw, 'base64').toString('binary').replace(/(^|\r\n)\.\./g, '$1.');
+        out.set(m.uidl, Buffer.from(raw, 'binary'));
+      }
+    }
+    return out;
+  }
+
+  async quit() { /* 유지되는 연결 없음 */ }
+}
+
+module.exports = { Pop3, RelayPop3 };

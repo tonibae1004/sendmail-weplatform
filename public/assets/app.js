@@ -590,14 +590,14 @@
             <b>hiworks 연결이 "인증 실패(535)"로 실패할 때 확인 순서</b> (서버 주소·포트는 정상이고 하이웍스가 계정을 거부하는 상태)
             <ol style="margin:6px 0 0 18px;padding:0;line-height:1.8">
               <li>하이웍스에 <b>contact@weplatform.kr 계정으로 로그인</b> → 메일 › 환경설정 › <b>메일 프로그램 환경 설정 안내</b> 화면에서 <b>메일 전용 비밀번호 설정</b>을 눌러 비밀번호를 만듭니다. OTP 로그인을 쓰는 계정은 하이웍스 비밀번호가 아니라 이 <b>메일 전용 비밀번호</b>만 통과됩니다.</li>
-              <li>같은 메뉴의 <b>POP3/SMTP 설정</b>을 <b>사용</b>으로 켜고, <b>허용 국가</b>에 <b>싱가포르</b>(이 사이트의 서버 위치)를 포함합니다.</li>
+              <li>같은 메뉴의 <b>POP3/SMTP 설정</b>을 <b>사용</b>으로 켭니다. 허용 국가 설정이 있다면 대한민국이 포함되어 있으면 됩니다 (중계 서버가 서울에서 접속).</li>
               <li>아래 <b>SMTP 비밀번호</b> 칸에 그 메일 전용 비밀번호를 입력하고 저장 → SMTP · POP3 연결 테스트를 누릅니다. 아이디는 전체 메일 주소(contact@weplatform.kr)입니다.</li>
               <li>서버: 보내는 메일 smtps.hiworks.com : 465 (SSL), 받는 메일 pop3s.hiworks.com : 995 (SSL).</li>
               <li>테스트 결과가 <b>"연결 실패(시간 초과)"</b>이면 비밀번호 문제가 아닙니다. Render <b>무료 플랜은 메일 발송 포트(25·465·587)를 차단</b>하므로, 아래 <b>발송 중계 서버</b> 항목에 Cloudflare Worker 주소와 비밀키를 등록하면 무료 플랜에서도 발송됩니다.</li>
             </ol>
           </div>` },
-        { id: 'relay', title: '발송 중계 서버 (Cloudflare Worker)', sub: 'Render 무료 플랜은 메일 발송 포트가 막혀 있어, 이 중계 서버를 거쳐 하이웍스로 발송합니다', test: { id: 'testRelay', label: '중계 경유 발송 테스트' }, help: `
-          <div class="note" style="margin-top:12px">주소와 비밀키를 모두 입력하면 모든 메일이 <b>사이트 → 중계 서버(HTTPS) → smtps.hiworks.com:465</b> 경로로 나갑니다. 발송 계정과 비밀번호는 위 SMTP 항목 값을 그대로 씁니다. 주소를 비우면 SMTP 서버에 직접 접속합니다(유료 플랜용).</div>` },
+        { id: 'relay', title: '발송 중계 서버 (Cloudflare Worker)', sub: '해외 서버(Render)에서는 하이웍스에 직접 접속할 수 없어, 이 중계 서버를 거쳐 발송·수신합니다', test: { id: 'testRelay', label: '중계 경유 발송 테스트' }, help: `
+          <div class="note" style="margin-top:12px">주소와 비밀키를 모두 입력하면 모든 메일이 <b>사이트 → 중계 서버(HTTPS) → smtps.hiworks.com:465</b> 경로로 나갑니다. 받은편지함 확인(POP3)도 같은 중계 서버를 거칩니다. 하이웍스는 해외 IP 접속을 받지 않아 중계 서버는 서울 리전에서 실행됩니다. 발송 계정과 비밀번호는 위 SMTP 항목 값을 그대로 씁니다. 주소를 비우면 메일 서버에 직접 접속합니다(국내 서버용).</div>` },
         { id: 'pop3', title: 'hiworks POP3 (메일 수신)', sub: '받은편지함을 읽어 회신·반송을 자동 반영 — 아이디/비밀번호를 비우면 SMTP 계정을 그대로 사용', test: { id: 'testPop3', label: 'POP3 연결 테스트' } },
         { id: 'sheets', title: '구글 시트 연동', sub: '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', test: { id: 'testSheet', label: '시트 연결 테스트' } },
       ];

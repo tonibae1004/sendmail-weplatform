@@ -1,7 +1,7 @@
 // 수신 메일 처리: hiworks POP3로 받은 편지함을 읽어 회신·반송을 발송내역에 반영
 const { simpleParser } = require('mailparser');
 const { db, getConfig, setSetting, getSetting, normalizeEmail, splitEmails } = require('../db');
-const { Pop3 } = require('./pop3');
+const { Pop3, RelayPop3 } = require('./pop3');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS inbox (
@@ -36,17 +36,30 @@ function receiveConfig() {
     user, pass,
     pollMinutes: poll === '' ? 5 : Number(poll),
     configured: !!(user && pass),
+    // 발송과 같은 중계 서버를 사용 (설정되어 있으면 Worker 경유)
+    relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
+    relaySecret: getConfig('MAIL_RELAY_SECRET'),
   };
+}
+
+function makeClient(cfg, timeout) {
+  if (cfg.relayUrl && cfg.relaySecret) return new RelayPop3({ host: cfg.host, port: cfg.port, relayUrl: cfg.relayUrl, relaySecret: cfg.relaySecret });
+  return new Pop3({ host: cfg.host, port: cfg.port, ...(timeout ? { timeout } : {}) });
 }
 
 function explainPop3Error(e) {
   const msg = String((e && e.message) || e);
+  if (e && e.relay === 'unreachable') return msg + ' — 관리 > API 관리의 중계 서버 주소(MAIL_RELAY_URL)를 확인해 주세요.';
+  if (e && e.relay === 'secret') return '중계 서버 인증 실패: 사이트의 중계 비밀키(MAIL_RELAY_SECRET)가 Cloudflare Worker의 RELAY_SECRET과 다릅니다.';
+  if (e && e.relay === 'connect') return '중계 서버가 하이웍스 수신 서버에 연결하지 못했습니다: ' + msg.slice(0, 160);
+  if (e && e.relay === 'request') return '수신 요청 오류: ' + msg.slice(0, 200) + ' (중계 Worker가 최신 버전으로 배포되었는지 확인해 주세요)';
   if (/AUTH|Access denied|authentication|password|permission/i.test(msg)) {
     return '수신 인증 실패: 하이웍스가 아이디/비밀번호를 거부했습니다. 하이웍스 메일 > 환경설정에서 POP3/SMTP를 "사용"으로 켜고, '
       + 'OTP 로그인을 쓰는 계정은 "메일 전용 비밀번호"를 발급해 입력해 주세요. (서버 응답: ' + msg.slice(0, 140) + ')';
   }
   if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|시간 초과|EAI_AGAIN/i.test(msg)) {
-    return '수신 서버 연결 실패: 호스트/포트(pop3s.hiworks.com, 995)를 확인해 주세요. (' + msg.slice(0, 120) + ')';
+    return '수신 서버 연결 실패: 호스트/포트(pop3s.hiworks.com, 995)를 확인해 주세요. 하이웍스는 해외 IP 접속을 받지 않으므로, '
+      + '해외 서버에서는 관리 > API 관리에 중계 서버 주소와 비밀키를 등록해야 합니다. (' + msg.slice(0, 120) + ')';
   }
   return msg;
 }
@@ -115,7 +128,7 @@ async function fetchInbox() {
   const cfg = receiveConfig();
   if (!cfg.configured) throw new Error('수신 계정이 설정되지 않았습니다. 관리 > API 관리에서 계정/비밀번호를 등록해 주세요.');
   running = true;
-  const client = new Pop3({ host: cfg.host, port: cfg.port });
+  const client = makeClient(cfg);
   const result = { total: 0, fetched: 0, replies: 0, bounces: 0, others: 0, skippedOld: 0 };
   try {
     await client.connect();
@@ -136,18 +149,23 @@ async function fetchInbox() {
     }
     fresh = fresh.slice(-MAX_PER_RUN);
     const own = normalizeEmail(cfg.user);
-    for (const m of fresh) {
-      try {
-        const raw = await client.top(m.n, 200);
-        const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextLinks: true });
-        const kind = processMessage(m.uidl, parsed, own);
-        result.fetched++;
-        if (kind === 'reply') result.replies++; else if (kind === 'bounce') result.bounces++; else result.others++;
-      } catch (e) {
-        if (client.error) throw e;          // 연결이 끊긴 경우 중단
-        console.error('[inbox] 메일 처리 실패', m.uidl, e.message);
+    for (let i = 0; i < fresh.length; i += 20) {
+      const chunk = fresh.slice(i, i + 20);
+      const raws = await client.topMany(chunk, 200);     // 연결·인증 오류는 여기서 중단
+      for (const m of chunk) {
+        const raw = raws.get(m.uidl);
+        if (raw) {
+          try {
+            const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextLinks: true });
+            const kind = processMessage(m.uidl, parsed, own);
+            result.fetched++;
+            if (kind === 'reply') result.replies++; else if (kind === 'bounce') result.bounces++; else result.others++;
+          } catch (e) {
+            console.error('[inbox] 메일 처리 실패', m.uidl, e.message);
+          }
+        }
+        markSeen.run(m.uidl);
       }
-      markSeen.run(m.uidl);
     }
     await client.quit();
     setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
@@ -168,7 +186,7 @@ async function fetchInbox() {
 async function verifyPop3() {
   const cfg = receiveConfig();
   if (!cfg.configured) throw new Error('수신 계정이 설정되지 않았습니다.');
-  const client = new Pop3({ host: cfg.host, port: cfg.port, timeout: 15000 });
+  const client = makeClient(cfg, 15000);
   try {
     await client.connect();
     await client.login(cfg.user, cfg.pass);
@@ -185,6 +203,7 @@ function inboxStatus() {
   const cfg = receiveConfig();
   return {
     host: cfg.host, port: cfg.port, user: cfg.user, configured: cfg.configured, pollMinutes: cfg.pollMinutes,
+    mode: cfg.relayUrl && cfg.relaySecret ? 'relay' : 'direct',
     lastCheck: getSetting('INBOX_LAST_CHECK', ''), lastResult: getSetting('INBOX_LAST_RESULT', ''),
   };
 }
