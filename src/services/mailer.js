@@ -21,13 +21,24 @@ function smtpConfig() {
   };
 }
 
+const RELAY_CONNECT_RETRIES = 8;
+
 // 메일을 raw MIME으로만 만들어 주는 nodemailer 빌더 (실제 전송 없음)
 const mimeBuilder = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows' });
 
 // 중계 서버 경유 발송: nodemailer transporter와 같은 모양(sendMail / verify / close)
 function relaySender(SMTP) {
   const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
+  // 연결 단계 실패(Worker가 서울 밖에서 실행된 경우)는 아무것도 전송되지 않은 상태이므로 안전하게 재시도
   async function call(pathname, extraHeaders, body) {
+    let lastErr;
+    for (let attempt = 1; attempt <= RELAY_CONNECT_RETRIES; attempt++) {
+      try { return await callOnce(pathname, extraHeaders, body); }
+      catch (e) { lastErr = e; if (e.relay !== 'connect') throw e; await new Promise((r) => setTimeout(r, 300)); }
+    }
+    throw lastErr;
+  }
+  async function callOnce(pathname, extraHeaders, body) {
     let res;
     try {
       res = await fetch(SMTP.relayUrl + pathname, {

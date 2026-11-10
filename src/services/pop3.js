@@ -116,7 +116,17 @@ class RelayPop3 {
   async connect() { /* 요청마다 Worker가 접속 */ }
   async login(user, pass) { this.user = user; this.pass = pass; }
 
+  // 연결 단계 실패(Worker가 서울 밖에서 실행된 경우)는 재시도
   async call(pathname, body) {
+    let lastErr;
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      try { this.error = null; return await this.callOnce(pathname, body); }
+      catch (e) { lastErr = e; if (e.relay !== 'connect') throw e; await new Promise((r) => setTimeout(r, 300)); }
+    }
+    throw lastErr;
+  }
+
+  async callOnce(pathname, body) {
     const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
     let res;
     try {

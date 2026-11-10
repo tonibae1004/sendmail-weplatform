@@ -14,6 +14,8 @@ import { connect } from 'cloudflare:sockets';
 
 const MAX_BYTES = 40 * 1024 * 1024;          // hiworks SIZE 한도(41,943,040)보다 조금 작게
 const MAX_RCPT = 50;
+// 서울 리전에서는 0.1초 안에 연결된다. 다른 지역에서 실행된 요청은 빨리 포기해 사이트가 곧바로 재시도하게 한다.
+const CONNECT_TIMEOUT_MS = 4000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const ADDR_RE = /^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/;
@@ -92,7 +94,7 @@ async function openSession({ host, port, user, pass, ehlo, plaintext }) {
   let socket;
   try {
     socket = connect({ hostname: host, port }, { secureTransport, allowHalfOpen: false });
-    await withTimeout(socket.opened, 15000, 'connect', `${host}:${port} 연결 시간 초과`);
+    await withTimeout(socket.opened, CONNECT_TIMEOUT_MS, 'connect', `${host}:${port} 연결 시간 초과`);
   } catch (e) {
     if (e instanceof SmtpError) throw e;
     throw new SmtpError('connect', `${host}:${port} 연결 실패: ${e.message}`);
@@ -254,7 +256,7 @@ async function openPop3({ host, port, user, pass, plaintext }) {
   let socket;
   try {
     socket = connect({ hostname: host, port }, { secureTransport: plaintext ? 'off' : 'on', allowHalfOpen: false });
-    await withTimeout(socket.opened, 15000, 'connect', `${host}:${port} 연결 시간 초과`);
+    await withTimeout(socket.opened, CONNECT_TIMEOUT_MS, 'connect', `${host}:${port} 연결 시간 초과`);
   } catch (e) {
     if (e instanceof SmtpError) throw e;
     throw new SmtpError('connect', `${host}:${port} 연결 실패: ${e.message}`);
