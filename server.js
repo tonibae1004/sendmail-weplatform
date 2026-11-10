@@ -35,7 +35,15 @@ app.options('/api/public/inquiry', (req, res) => {
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.sendStatus(204);
 });
-app.get('/healthz', (req, res) => res.json({ ok: true }));
+// 상태 확인: 비밀 값 없이 메일 설정 여부만 알려 준다
+app.get('/healthz', (req, res) => {
+  let mail = null;
+  try {
+    const m = require('./src/services/mailer').smtpConfig();
+    mail = { mode: m.relayUrl ? 'relay' : 'direct', account: !!(m.user && m.pass), relaySecret: !!m.relaySecret };
+  } catch { /* noop */ }
+  res.json({ ok: true, mail });
+});
 
 // ---- 인증 ----
 app.post('/api/login', (req, res) => {

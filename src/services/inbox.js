@@ -76,7 +76,11 @@ function isBounce(fromEmail, subject) {
 }
 
 // 한 통 처리 → inbox 행 삽입, 회신/반송을 발송내역에 반영
-function processMessage(uidl, parsed, ownAddress) {
+// opts.alsoOwn: 우리 쪽 주소로 취급할 추가 주소(공식 발송 주소 등)
+// opts.onlyAddressedTo: 회신·반송이 아닌 일반 메일은 이 주소로 온 것만 저장 (개인 메일함을 읽을 때 사적인 메일 제외)
+function processMessage(uidl, parsed, ownAddress, opts = {}) {
+  const ownSet = new Set([ownAddress, ...(opts.alsoOwn || [])].filter(Boolean));
+  const addrs = (field) => [].concat(field || []).flatMap((f) => (f.value || []).map((v) => normalizeEmail(v.address || '')));
   const fromObj = (parsed.from && parsed.from.value && parsed.from.value[0]) || {};
   const fromEmail = normalizeEmail(fromObj.address || '');
   const fromName = fromObj.name || '';
@@ -92,7 +96,7 @@ function processMessage(uidl, parsed, ownAddress) {
     kind = 'bounce';
     // 반송 본문에 적힌 수신자 주소 중 우리가 보낸 주소를 찾아 실패 처리
     for (const addr of splitEmails(text + ' ' + subject)) {
-      if (addr === ownAddress) continue;
+      if (ownSet.has(addr)) continue;
       const s = findSend.get(addr);
       if (!s) continue;
       sendId = s.id; campaignId = s.campaign_id; company = s.company_name;
@@ -100,7 +104,7 @@ function processMessage(uidl, parsed, ownAddress) {
       db.prepare('UPDATE campaigns SET sent = MAX(sent - 1, 0), failed = failed + 1 WHERE id = ?').run(s.campaign_id);
       break;
     }
-  } else if (fromEmail && fromEmail !== ownAddress) {
+  } else if (fromEmail && !ownSet.has(fromEmail)) {
     const s = findSend.get(fromEmail);
     // 우리가 보낸 뒤에 온 메일만 회신으로 인정
     if (s && (!s.sent_at || received >= s.sent_at)) {
@@ -116,6 +120,11 @@ function processMessage(uidl, parsed, ownAddress) {
     }
   }
 
+  if (kind === 'other' && opts.onlyAddressedTo) {
+    const rcpts = [...addrs(parsed.to), ...addrs(parsed.cc)];
+    if (!rcpts.includes(opts.onlyAddressedTo)) return 'ignored';
+  }
+
   db.prepare(`INSERT OR IGNORE INTO inbox(uidl, from_email, from_name, subject, received_at, snippet, kind, send_id, campaign_id, company_name, inquiry_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(uidl, fromEmail, fromName, subject, received, snippet, kind, sendId, campaignId, company, inquiryId);
@@ -129,7 +138,7 @@ async function fetchInbox() {
   if (!cfg.configured) throw new Error('수신 계정이 설정되지 않았습니다. 관리 > API 관리에서 계정/비밀번호를 등록해 주세요.');
   running = true;
   const client = makeClient(cfg);
-  const result = { total: 0, fetched: 0, replies: 0, bounces: 0, others: 0, skippedOld: 0 };
+  const result = { total: 0, fetched: 0, replies: 0, bounces: 0, others: 0, ignored: 0, skippedOld: 0 };
   try {
     await client.connect();
     await client.login(cfg.user, cfg.pass);
@@ -149,6 +158,9 @@ async function fetchInbox() {
     }
     fresh = fresh.slice(-MAX_PER_RUN);
     const own = normalizeEmail(cfg.user);
+    // 로그인 계정(개인 메일함)과 공식 발송 주소가 다르면, 회신·반송 외에는 공식 주소로 온 메일만 저장
+    const publicAddr = normalizeEmail(getConfig('MAIL_FROM') || cfg.user);
+    const opts = publicAddr && publicAddr !== own ? { alsoOwn: [publicAddr], onlyAddressedTo: publicAddr } : {};
     for (let i = 0; i < fresh.length; i += 20) {
       const chunk = fresh.slice(i, i + 20);
       const raws = await client.topMany(chunk, 200);     // 연결·인증 오류는 여기서 중단
@@ -157,9 +169,10 @@ async function fetchInbox() {
         if (raw) {
           try {
             const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextLinks: true });
-            const kind = processMessage(m.uidl, parsed, own);
+            const kind = processMessage(m.uidl, parsed, own, opts);
             result.fetched++;
-            if (kind === 'reply') result.replies++; else if (kind === 'bounce') result.bounces++; else result.others++;
+            if (kind === 'reply') result.replies++; else if (kind === 'bounce') result.bounces++;
+            else if (kind === 'ignored') result.ignored++; else result.others++;
           } catch (e) {
             console.error('[inbox] 메일 처리 실패', m.uidl, e.message);
           }

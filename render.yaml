@@ -36,7 +36,7 @@ services:
       - key: SMTP_SECURE
         value: "true"
       - key: SMTP_USER
-        value: contact@weplatform.kr
+        value: hun1878@weplatform.kr     # 하이웍스 로그인 계정 (contact@는 로그인 계정이 아니라 발송 주소)
       - key: SMTP_PASS
         sync: false          # 대시보드에서 직접 입력
       - key: MAIL_FROM
@@ -50,7 +50,7 @@ services:
       - key: ADVERTISER_SHEET_CSV
         value: https://docs.google.com/spreadsheets/d/1IXDtknQCj5jTI-w-KXAERbc4IovvvmHdZkQqEflrYkg/export?format=csv&gid=1256917528
       - key: MAIL_RELAY_URL
-        sync: false          # 예: https://weplatform-mail-relay.<계정>.workers.dev
+        value: https://weplatform-mail-relay.tonibae1004.workers.dev
       - key: MAIL_RELAY_SECRET
         sync: false
       - key: NAVER_CLIENT_ID

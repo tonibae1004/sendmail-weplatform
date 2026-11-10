@@ -494,7 +494,7 @@
       const failed = /^실패/.test(st.lastResult || '');
       container.innerHTML = `
         <div class="note ${failed ? 'warn' : ''}"><b>${esc(st.user || '수신 계정 미설정')}</b> 받은편지함을 ${st.pollMinutes > 0 ? `${st.pollMinutes}분마다 자동으로` : '수동으로만'} 확인합니다 (${esc(st.host)}:${st.port}).
-          발송한 업체가 회신하면 발송내역의 회신 상태가 <b>회신</b>으로 바뀌고 <a href="#/manage/inquiries">고객 관리</a>에 신규 건으로 등록됩니다. 반송 메일은 해당 발송 건을 실패로 표시합니다.<br>
+          개인 메일함을 읽는 경우 사적인 메일은 저장하지 않고, 발송한 업체의 회신·반송과 공식 발송 주소로 온 메일만 기록합니다. 발송한 업체가 회신하면 발송내역의 회신 상태가 <b>회신</b>으로 바뀌고 <a href="#/manage/inquiries">고객 관리</a>에 신규 건으로 등록됩니다. 반송 메일은 해당 발송 건을 실패로 표시합니다.<br>
           <span class="small">마지막 확인: ${esc(st.lastCheck || '없음')} · ${esc(st.lastResult || '아직 확인하지 않았습니다.')}</span>
           ${failed ? '<div class="small" style="margin-top:4px">계정/비밀번호는 <a href="#/manage/api">관리 › API 관리</a>에서 수정할 수 있습니다.</div>' : ''}</div>
         <div class="grid grid-4 mb">
@@ -589,9 +589,8 @@
           <div class="note warn" style="margin-top:12px">
             <b>hiworks 연결이 "인증 실패(535)"로 실패할 때 확인 순서</b> (서버 주소·포트는 정상이고 하이웍스가 계정을 거부하는 상태)
             <ol style="margin:6px 0 0 18px;padding:0;line-height:1.8">
-              <li>하이웍스에 <b>contact@weplatform.kr 계정으로 로그인</b> → 메일 › 환경설정 › <b>메일 프로그램 환경 설정 안내</b> 화면에서 <b>메일 전용 비밀번호 설정</b>을 눌러 비밀번호를 만듭니다. OTP 로그인을 쓰는 계정은 하이웍스 비밀번호가 아니라 이 <b>메일 전용 비밀번호</b>만 통과됩니다.</li>
-              <li>같은 메뉴의 <b>POP3/SMTP 설정</b>을 <b>사용</b>으로 켭니다. 허용 국가 설정이 있다면 대한민국이 포함되어 있으면 됩니다 (중계 서버가 서울에서 접속).</li>
-              <li>아래 <b>SMTP 비밀번호</b> 칸에 그 메일 전용 비밀번호를 입력하고 저장 → SMTP · POP3 연결 테스트를 누릅니다. 아이디는 전체 메일 주소(contact@weplatform.kr)입니다.</li>
+              <li><b>하이웍스 로그인 계정</b> 칸에는 실제 로그인하는 본인 계정(예: hun1878@weplatform.kr)을, <b>공식 발송 메일 주소</b> 칸에는 수신자에게 보일 주소(contact@weplatform.kr)를 넣습니다. contact@는 로그인 계정이 아닙니다.</li>
+              <li>비밀번호는 하이웍스 메일 › 환경설정 › <b>메일 프로그램 환경 설정 안내</b>의 <b>메일 전용 비밀번호</b>입니다. OTP 로그인을 쓰는 계정은 하이웍스 비밀번호로는 통과되지 않습니다. 같은 메뉴의 <b>POP3/SMTP 설정</b>이 <b>사용</b>이어야 합니다.</li>
               <li>서버: 보내는 메일 smtps.hiworks.com : 465 (SSL), 받는 메일 pop3s.hiworks.com : 995 (SSL).</li>
               <li>테스트 결과가 <b>"연결 실패(시간 초과)"</b>이면 비밀번호 문제가 아닙니다. Render <b>무료 플랜은 메일 발송 포트(25·465·587)를 차단</b>하므로, 아래 <b>발송 중계 서버</b> 항목에 Cloudflare Worker 주소와 비밀키를 등록하면 무료 플랜에서도 발송됩니다.</li>
             </ol>
