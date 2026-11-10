@@ -1,0 +1,13 @@
+# 위플랫폼 메일 중계 Worker (Cloudflare Workers 무료 플랜)
+# 배포:  cd relay  →  npx wrangler login  →  npx wrangler deploy  →  npx wrangler secret put RELAY_SECRET
+name = "weplatform-mail-relay"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[vars]
+# 이 Worker가 접속을 대신해 주는 SMTP 서버 (그 외 호스트는 거부)
+ALLOWED_HOSTS = "smtps.hiworks.com,smtp.hiworks.com"
+
+[observability]
+enabled = true

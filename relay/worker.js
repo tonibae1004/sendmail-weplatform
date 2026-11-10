@@ -1,0 +1,198 @@
+// 위플랫폼 메일 중계 (Cloudflare Worker)
+// Render 무료 플랜은 외부 SMTP 포트(25·465·587)가 막혀 있어, 사이트가 HTTPS로 이 Worker에 메일을 넘기면
+// Worker가 hiworks SMTP 서버(smtps.hiworks.com:465)에 대신 접속해 전달한다.
+//
+//   POST /verify  : 접속 + 로그인만 확인
+//   POST /send    : 본문(raw MIME, CRLF, dot-stuffing 완료)을 그대로 전달
+//
+// 요청 헤더
+//   Authorization: Bearer <RELAY_SECRET>
+//   X-Smtp-Host / X-Smtp-Port          : 접속할 SMTP 서버 (ALLOWED_HOSTS에 있는 호스트만 허용)
+//   X-Smtp-User / X-Smtp-Pass          : base64(UTF-8)
+//   X-Mail-From / X-Rcpt-To            : 봉투 발신자 / 수신자(쉼표 구분) — /send 전용
+import { connect } from 'cloudflare:sockets';
+
+const MAX_BYTES = 40 * 1024 * 1024;          // hiworks SIZE 한도(41,943,040)보다 조금 작게
+const MAX_RCPT = 50;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const ADDR_RE = /^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/;
+
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
+  status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+});
+
+class SmtpError extends Error {
+  constructor(stage, message, code) { super(message); this.stage = stage; this.code = code; }
+}
+
+function safeEqual(a, b) {
+  const x = enc.encode(String(a)), y = enc.encode(String(b));
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i % (y.length || 1)];
+  return diff === 0 && y.length > 0;
+}
+
+function withTimeout(promise, ms, stage, message) {
+  let timer;
+  const t = new Promise((_, reject) => { timer = setTimeout(() => reject(new SmtpError(stage, message)), ms); });
+  return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
+class Smtp {
+  constructor(socket) {
+    this.socket = socket;
+    this.reader = socket.readable.getReader();
+    this.writer = socket.writable.getWriter();
+    this.buf = '';
+  }
+
+  // 여러 줄 응답("250-..." 반복 후 "250 ...")의 마지막 줄까지 읽는다
+  async reply(stage) {
+    for (;;) {
+      let start = 0;
+      for (;;) {
+        const nl = this.buf.indexOf('\r\n', start);
+        if (nl < 0) break;
+        const line = this.buf.slice(start, nl);
+        start = nl + 2;
+        if (/^\d{3}(?: |$)/.test(line)) {
+          const text = this.buf.slice(0, nl).replace(/\r\n/g, ' ').trim();
+          this.buf = this.buf.slice(start);
+          return { code: Number(line.slice(0, 3)), text };
+        }
+      }
+      const { value, done } = await withTimeout(this.reader.read(), 60000, stage, 'SMTP 서버 응답 시간 초과');
+      if (done) throw new SmtpError(stage, 'SMTP 서버가 연결을 종료했습니다.');
+      this.buf += dec.decode(value, { stream: true });
+    }
+  }
+
+  async expect(stage, okClasses) {
+    const r = await this.reply(stage);
+    if (!okClasses.includes(Math.floor(r.code / 100))) throw new SmtpError(stage, r.text, r.code);
+    return r;
+  }
+
+  async cmd(line, stage, okClasses = [2]) {
+    await this.writer.write(enc.encode(line + '\r\n'));
+    return this.expect(stage, okClasses);
+  }
+
+  release() {
+    this.reader.releaseLock();
+    this.writer.releaseLock();
+  }
+}
+
+// 접속 → 인사 → (STARTTLS) → EHLO → AUTH
+async function openSession({ host, port, user, pass, ehlo, plaintext }) {
+  const implicitTls = port === 465;
+  const secureTransport = plaintext ? 'off' : (implicitTls ? 'on' : 'starttls');
+  let socket;
+  try {
+    socket = connect({ hostname: host, port }, { secureTransport, allowHalfOpen: false });
+    await withTimeout(socket.opened, 15000, 'connect', `${host}:${port} 연결 시간 초과`);
+  } catch (e) {
+    if (e instanceof SmtpError) throw e;
+    throw new SmtpError('connect', `${host}:${port} 연결 실패: ${e.message}`);
+  }
+  let smtp = new Smtp(socket);
+  await smtp.expect('greeting', [2]);
+  await smtp.cmd(`EHLO ${ehlo}`, 'ehlo');
+  if (secureTransport === 'starttls') {
+    await smtp.cmd('STARTTLS', 'starttls');
+    smtp.release();
+    socket = socket.startTls();
+    smtp = new Smtp(socket);
+    await smtp.cmd(`EHLO ${ehlo}`, 'ehlo');
+  }
+  // AUTH PLAIN: base64("\0" + user + "\0" + pass) — user/pass는 UTF-8 바이트 그대로
+  const token = btoa('\u0000' + user + '\u0000' + pass);
+  await smtp.cmd(`AUTH PLAIN ${token}`, 'auth');
+  return { smtp, socket };
+}
+
+async function closeSession(session) {
+  if (!session) return;
+  try { await withTimeout(session.smtp.cmd('QUIT', 'quit', [2, 4, 5]), 5000, 'quit', 'quit timeout'); } catch { /* noop */ }
+  try { await session.socket.close(); } catch { /* noop */ }
+}
+
+function readTarget(request, env) {
+  const h = request.headers;
+  const host = (h.get('x-smtp-host') || '').trim().toLowerCase();
+  const port = Number(h.get('x-smtp-port') || 465);
+  const allowed = String(env.ALLOWED_HOSTS || 'smtps.hiworks.com').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!host || !allowed.includes(host)) throw new SmtpError('request', `허용되지 않은 SMTP 호스트입니다: ${host || '(없음)'}`);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new SmtpError('request', '잘못된 포트입니다.');
+  let user, pass;
+  try { user = atob(h.get('x-smtp-user') || ''); pass = atob(h.get('x-smtp-pass') || ''); }
+  catch { throw new SmtpError('request', 'SMTP 계정 헤더 형식이 잘못되었습니다.'); }
+  if (!user || !pass) throw new SmtpError('request', 'SMTP 계정이 전달되지 않았습니다.');
+  // 로컬 개발(wrangler dev) 전용: 테스트용 가짜 SMTP 서버에 평문으로 접속
+  const plaintext = env.DEV_PLAINTEXT === '1' && (host === '127.0.0.1' || host === 'localhost');
+  return { host, port, user, pass, plaintext, ehlo: new URL(request.url).hostname };
+}
+
+async function handleVerify(request, env) {
+  const target = readTarget(request, env);
+  const session = await openSession(target);
+  await closeSession(session);
+  return json({ ok: true });
+}
+
+async function handleSend(request, env) {
+  const target = readTarget(request, env);
+  const from = (request.headers.get('x-mail-from') || '').trim();
+  const rcpts = (request.headers.get('x-rcpt-to') || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (!ADDR_RE.test(from)) throw new SmtpError('request', '발신 주소 형식이 잘못되었습니다.');
+  if (!rcpts.length || rcpts.length > MAX_RCPT || !rcpts.every((r) => ADDR_RE.test(r))) throw new SmtpError('request', '수신 주소 형식이 잘못되었습니다.');
+
+  const declared = Number(request.headers.get('content-length') || 0);
+  if (declared > MAX_BYTES) throw new SmtpError('request', '메일 크기가 40MB를 넘습니다.');
+  const body = new Uint8Array(await request.arrayBuffer());
+  if (!body.length) throw new SmtpError('request', '메일 본문이 비어 있습니다.');
+  if (body.length > MAX_BYTES) throw new SmtpError('request', '메일 크기가 40MB를 넘습니다.');
+  const n = body.length;
+  const endsWithCrlf = n >= 2 && body[n - 2] === 13 && body[n - 1] === 10;
+
+  let session;
+  try {
+    session = await openSession(target);
+    const { smtp } = session;
+    await smtp.cmd(`MAIL FROM:<${from}>`, 'mail');
+    for (const r of rcpts) await smtp.cmd(`RCPT TO:<${r}>`, 'rcpt');
+    await smtp.cmd('DATA', 'data', [3]);
+    await smtp.writer.write(body);
+    await smtp.writer.write(enc.encode(endsWithCrlf ? '.\r\n' : '\r\n.\r\n'));
+    const done = await smtp.expect('data-end', [2]);
+    return json({ ok: true, response: done.text, accepted: rcpts });
+  } finally {
+    await closeSession(session);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === 'GET' && url.pathname === '/') return json({ ok: true, service: 'weplatform-mail-relay' });
+    if (request.method !== 'POST' || (url.pathname !== '/send' && url.pathname !== '/verify')) return json({ ok: false, error: 'not found' }, 404);
+
+    if (!env.RELAY_SECRET) return json({ ok: false, stage: 'relay', error: '중계 서버에 RELAY_SECRET이 설정되지 않았습니다.' }, 500);
+    const auth = request.headers.get('authorization') || '';
+    if (!auth.startsWith('Bearer ') || !safeEqual(auth.slice(7), env.RELAY_SECRET)) {
+      return json({ ok: false, stage: 'relay', error: '중계 서버 인증 실패 (RELAY_SECRET 불일치)' }, 401);
+    }
+
+    try {
+      return url.pathname === '/verify' ? await handleVerify(request, env) : await handleSend(request, env);
+    } catch (e) {
+      if (e instanceof SmtpError) {
+        const status = e.stage === 'request' ? 400 : 502;
+        return json({ ok: false, stage: e.stage, code: e.code || null, error: e.message }, status);
+      }
+      return json({ ok: false, stage: 'relay', error: String((e && e.message) || e) }, 500);
+    }
+  },
+};

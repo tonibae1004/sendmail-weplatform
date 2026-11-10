@@ -35,7 +35,7 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 4. 배포가 끝나면 `https://weplatform-sales.onrender.com` 형태의 URL로 접속할 수 있습니다.
 
 - 현재 `render.yaml`은 **free 플랜**입니다. 15분 미접속 시 절전되어 첫 접속이 느리고, 재배포 시 업로드 파일/DB가 초기화됩니다(영업금지·기광고주 시드는 자동 재적재). 관리 → 백업으로 주기적으로 JSON 백업을 받아두세요.
-- **free 플랜에서는 메일을 발송할 수 없습니다.** Render가 무료 웹 서비스의 외부 SMTP 포트(25·465·587)를 차단하고, 하이웍스는 이 포트로만 메일을 받습니다. 발송하려면 starter 이상이 필요합니다.
+- **free 플랜은 SMTP에 직접 접속할 수 없습니다.** Render가 무료 웹 서비스의 외부 SMTP 포트(25·465·587)를 차단하고, 하이웍스는 이 포트로만 메일을 받습니다. 그래서 아래 "발송 중계 서버"를 거쳐 발송합니다 (starter 이상이면 중계 없이 직접 접속 가능).
 - **항상 접속** 되려면 결제 카드를 등록한 뒤 `plan: starter`로 바꾸고 `disk` 블록 주석을 해제하고 `DATA_DIR`을 `/var/data`로 바꿔 푸시하면 됩니다.
 
 ## 환경변수
@@ -63,3 +63,17 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 - 서버가 받은편지함을 5분마다 확인합니다(`POP3_POLL_MINUTES`, 0이면 끔). 발송한 주소에서 온 메일은 발송내역의 회신 상태를 "회신"으로 바꾸고 고객 관리에 신규 건으로 등록하며, 반송 메일은 해당 발송 건을 실패로 표시합니다.
 - 메일은 서버에서 삭제하지 않고 머리글과 본문 앞부분만 읽습니다. 최초 연결 시에는 최근 100통만 읽습니다.
 - 인증이 거부되면 계정 잠금을 막기 위해 설정을 바꾸기 전까지 자동 재시도를 멈춥니다.
+
+## 발송 중계 서버 (Cloudflare Worker)
+
+`relay/` 폴더의 Worker는 사이트가 HTTPS로 넘긴 메일을 `smtps.hiworks.com:465`로 대신 전달합니다. Cloudflare 무료 플랜으로 충분합니다.
+
+1. Cloudflare 계정을 만들고 `cd relay` 후 `npx wrangler login` (브라우저 인증).
+2. `npx wrangler deploy` → 출력된 `https://weplatform-mail-relay.<계정>.workers.dev` 주소를 확인.
+3. `npx wrangler secret put RELAY_SECRET` 으로 긴 임의 문자열을 등록.
+4. 사이트의 관리 → API 관리 → 발송 중계 서버에 주소와 같은 비밀키를 저장하고 "중계 경유 발송 테스트"를 누릅니다. 재배포 후에도 유지되도록 Render 환경변수 `MAIL_RELAY_URL`, `MAIL_RELAY_SECRET`에도 넣어 둡니다.
+
+- Worker는 `ALLOWED_HOSTS`(기본 hiworks)에 있는 서버로만 접속하고, 비밀키가 맞는 요청만 처리합니다.
+- 하이웍스 계정·비밀번호는 Worker에 저장하지 않고 요청마다 HTTPS로 전달합니다.
+- 하이웍스에 허용 국가 설정이 있으면 "모든 국가 허용"이어야 합니다 (Cloudflare의 해외 IP로 접속).
+- 첨부 포함 메일 한 통의 최대 크기는 40MB입니다.

@@ -540,6 +540,8 @@ const SETTING_FIELDS = [
   { key: 'MAIL_FROM', group: 'smtp', label: '공식 발송 메일 주소', secret: false },
   { key: 'MAIL_FROM_NAME', group: 'smtp', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
   { key: 'MAIL_SEND_INTERVAL_MS', group: 'smtp', label: '메일 간 발송 간격 (ms)', secret: false, def: '1500' },
+  { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (비우면 SMTP 직접 접속)', secret: false, def: 'https://weplatform-mail-relay.<계정>.workers.dev' },
+  { key: 'MAIL_RELAY_SECRET', group: 'relay', label: '중계 비밀키 (Worker의 RELAY_SECRET과 동일)', secret: true },
   { key: 'POP3_HOST', group: 'pop3', label: 'POP3 호스트', secret: false, def: 'pop3s.hiworks.com' },
   { key: 'POP3_PORT', group: 'pop3', label: 'POP3 포트 (SSL)', secret: false, def: '995' },
   { key: 'POP3_USER', group: 'pop3', label: 'POP3 아이디 (비우면 SMTP 아이디 사용)', secret: false },

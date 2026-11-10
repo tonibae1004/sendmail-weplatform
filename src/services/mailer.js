@@ -15,6 +15,60 @@ function smtpConfig() {
     fromName: getConfig('MAIL_FROM_NAME') || '위플랫폼',
     from: getConfig('MAIL_FROM') || user,
     interval: Number(getConfig('MAIL_SEND_INTERVAL_MS') || 1500),
+    // 중계 서버(Cloudflare Worker) — 설정되어 있으면 SMTP에 직접 접속하지 않고 HTTPS로 넘긴다
+    relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
+    relaySecret: getConfig('MAIL_RELAY_SECRET'),
+  };
+}
+
+// 메일을 raw MIME으로만 만들어 주는 nodemailer 빌더 (실제 전송 없음)
+const mimeBuilder = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows' });
+
+// 중계 서버 경유 발송: nodemailer transporter와 같은 모양(sendMail / verify / close)
+function relaySender(SMTP) {
+  const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
+  async function call(pathname, extraHeaders, body) {
+    let res;
+    try {
+      res = await fetch(SMTP.relayUrl + pathname, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + SMTP.relaySecret,
+          'X-Smtp-Host': SMTP.host, 'X-Smtp-Port': String(SMTP.port),
+          'X-Smtp-User': b64(SMTP.user), 'X-Smtp-Pass': b64(SMTP.pass),
+          ...extraHeaders,
+        },
+        body,
+        signal: AbortSignal.timeout(180000),
+      });
+    } catch (e) {
+      const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e.cause && e.cause.message) || e.message));
+      err.relay = 'unreachable';
+      throw err;
+    }
+    let data = {};
+    try { data = await res.json(); } catch { /* JSON이 아닌 응답 */ }
+    if (res.ok && data.ok) return data;
+    const err = new Error(data.error || `중계 서버 오류 (HTTP ${res.status})`);
+    err.relay = res.status === 401 ? 'secret' : (data.stage || 'http');
+    err.responseCode = data.code || undefined;
+    throw err;
+  }
+  return {
+    verify: () => call('/verify', {}, undefined),
+    async sendMail(mail) {
+      const info = await mimeBuilder.sendMail(mail);
+      // SMTP DATA 규칙: 모든 줄바꿈은 CRLF(7bit 본문에 LF만 남는 경우가 있어 통일),
+      // 줄 맨 앞의 "."은 ".."으로 (dot-stuffing), 끝은 CRLF
+      let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
+      if (!raw.endsWith('\r\n')) raw += '\r\n';
+      return call('/send', {
+        'Content-Type': 'application/octet-stream',
+        'X-Mail-From': info.envelope.from,
+        'X-Rcpt-To': info.envelope.to.join(','),
+      }, Buffer.from(raw, 'latin1'));
+    },
+    close() {},
   };
 }
 
@@ -23,6 +77,10 @@ let transporterKey = '';
 function getTransporter() {
   const SMTP = smtpConfig();
   if (!SMTP.user || !SMTP.pass) throw new Error('SMTP 계정이 설정되지 않았습니다. 관리 > API 관리에서 SMTP 계정/비밀번호를 등록해 주세요.');
+  if (SMTP.relayUrl) {
+    if (!SMTP.relaySecret) throw new Error('중계 서버 주소는 있지만 중계 비밀키(MAIL_RELAY_SECRET)가 없습니다. 관리 > API 관리에서 등록해 주세요.');
+    return relaySender(SMTP);
+  }
   const key = JSON.stringify([SMTP.host, SMTP.port, SMTP.secure, SMTP.user, SMTP.pass]);
   if (!transporter || key !== transporterKey) {
     if (transporter) { try { transporter.close(); } catch { /* noop */ } }
@@ -39,22 +97,39 @@ function getTransporter() {
 
 function smtpStatus() {
   const SMTP = smtpConfig();
-  return { host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval, configured: !!(SMTP.user && SMTP.pass) };
+  return {
+    host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval,
+    configured: !!(SMTP.user && SMTP.pass),
+    mode: SMTP.relayUrl ? 'relay' : 'direct', relayUrl: SMTP.relayUrl,
+  };
 }
 
 // SMTP 오류를 담당자가 조치할 수 있는 문구로 변환
 function explainSmtpError(e) {
   const msg = String((e && e.message) || e);
   const code = e && (e.responseCode || e.code);
+  const viaRelay = !!(e && e.relay);
+  if (e && e.relay === 'unreachable') {
+    return msg + ' — 관리 > API 관리의 중계 서버 주소(MAIL_RELAY_URL)가 Cloudflare에 배포된 주소와 같은지 확인해 주세요.';
+  }
+  if (e && e.relay === 'secret') {
+    return '중계 서버 인증 실패: 사이트의 중계 비밀키(MAIL_RELAY_SECRET)가 Cloudflare Worker에 등록한 RELAY_SECRET과 다릅니다.';
+  }
   if (/535|authentication failed|Access denied|Invalid login/i.test(msg)) {
     return '인증 실패(535): 서버 연결은 정상이지만 hiworks가 아이디/비밀번호를 거부했습니다. '
-      + '① 하이웍스 메일 > 환경설정 > 기본 설정 > POP3/SMTP 설정이 "사용"인지 ② 허용 국가 설정에 싱가포르(Render 서버 위치)가 포함되는지 '
+      + '① 하이웍스 메일 > 환경설정 > 기본 설정 > POP3/SMTP 설정이 "사용"인지 '
+      + (viaRelay ? '② 허용 국가 설정이 있다면 "모든 국가 허용"인지 (중계 서버는 Cloudflare의 해외 IP로 접속합니다) '
+        : '② 허용 국가 설정에 싱가포르(Render 서버 위치)가 포함되는지 ')
       + '③ 메일 전용 비밀번호를 만든 계정이면 로그인 비밀번호 대신 전용 비밀번호를 입력했는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
+  if (e && e.relay === 'connect') {
+    return '중계 서버가 하이웍스에 연결하지 못했습니다: ' + msg.slice(0, 160);
+  }
+  if (viaRelay) return '발송 실패 (' + e.relay + (code ? ' ' + code : '') + '): ' + msg.slice(0, 300);
   if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || /timed? ?out|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg)) {
     if (process.env.RENDER) {
       return '서버 연결 실패(시간 초과): Render 무료 플랜은 외부 메일 발송 포트(25·465·587)를 차단합니다. 하이웍스는 이 세 포트로만 메일을 받으므로 '
-        + '무료 플랜에서는 발송할 수 없습니다. Render 서비스를 유료(Starter) 인스턴스로 올리면 바로 연결됩니다. 계정·비밀번호 문제가 아닙니다. (' + msg.slice(0, 80) + ')';
+        + '직접 접속으로는 발송할 수 없습니다. 관리 > API 관리에 중계 서버(Cloudflare Worker) 주소와 비밀키를 등록하거나, Render를 유료(Starter)로 올려 주세요. 계정·비밀번호 문제가 아닙니다. (' + msg.slice(0, 80) + ')';
     }
     return '서버 연결 실패: 호스트/포트(smtps.hiworks.com, 465, SSL 사용)를 확인해 주세요. (' + msg.slice(0, 120) + ')';
   }
@@ -169,8 +244,8 @@ async function runCampaign(cid) {
       const reason = explainSmtpError(e);
       db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
       db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
-      // 인증 실패는 모든 수신자에게 동일하게 실패하므로 캠페인을 중단하고 남은 건은 대기 상태로 둠
-      if (/인증 실패\(535\)/.test(reason)) {
+      // 인증 실패·중계 서버 장애는 모든 수신자에게 동일하게 실패하므로 캠페인을 중단하고 남은 건은 대기 상태로 둠
+      if (/인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay))) {
         db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(reason.slice(0, 500), cid);
         running.delete(cid);
         return;
