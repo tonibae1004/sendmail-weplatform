@@ -52,6 +52,10 @@ function explainSmtpError(e) {
       + '③ 메일 전용 비밀번호를 만든 계정이면 로그인 비밀번호 대신 전용 비밀번호를 입력했는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
   if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || /timed? ?out|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg)) {
+    if (process.env.RENDER) {
+      return '서버 연결 실패(시간 초과): Render 무료 플랜은 외부 메일 발송 포트(25·465·587)를 차단합니다. 하이웍스는 이 세 포트로만 메일을 받으므로 '
+        + '무료 플랜에서는 발송할 수 없습니다. Render 서비스를 유료(Starter) 인스턴스로 올리면 바로 연결됩니다. 계정·비밀번호 문제가 아닙니다. (' + msg.slice(0, 80) + ')';
+    }
     return '서버 연결 실패: 호스트/포트(smtps.hiworks.com, 465, SSL 사용)를 확인해 주세요. (' + msg.slice(0, 120) + ')';
   }
   if (/wrong version number|SSL|TLS/i.test(msg)) {

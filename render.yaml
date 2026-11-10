@@ -6,6 +6,7 @@ services:
     runtime: node
     region: singapore
     plan: free               # free: 15분 미접속 시 절전, 재배포 시 업로드 파일·DB 초기화
+                             # 주의: free 플랜은 외부 SMTP 포트(25·465·587)가 차단되어 메일 발송 불가 → 발송하려면 starter 필요
                              # 항상 켜두려면 plan: starter 로 바꾸고 아래 disk 블록의 주석을 해제하세요 (결제 카드 필요)
     # disk:
     #   name: weplatform-data

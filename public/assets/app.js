@@ -593,6 +593,7 @@
               <li>같은 메뉴의 <b>POP3/SMTP 설정</b>을 <b>사용</b>으로 켜고, <b>허용 국가</b>에 <b>싱가포르</b>(이 사이트의 서버 위치)를 포함합니다.</li>
               <li>아래 <b>SMTP 비밀번호</b> 칸에 그 메일 전용 비밀번호를 입력하고 저장 → SMTP · POP3 연결 테스트를 누릅니다. 아이디는 전체 메일 주소(contact@weplatform.kr)입니다.</li>
               <li>서버: 보내는 메일 smtps.hiworks.com : 465 (SSL), 받는 메일 pop3s.hiworks.com : 995 (SSL).</li>
+              <li>테스트 결과가 <b>"연결 실패(시간 초과)"</b>이면 비밀번호 문제가 아닙니다. Render <b>무료 플랜은 메일 발송 포트(25·465·587)를 차단</b>하므로, 발송하려면 Render 서비스를 유료(Starter) 인스턴스로 올려야 합니다.</li>
             </ol>
           </div>` },
         { id: 'pop3', title: 'hiworks POP3 (메일 수신)', sub: '받은편지함을 읽어 회신·반송을 자동 반영 — 아이디/비밀번호를 비우면 SMTP 계정을 그대로 사용', test: { id: 'testPop3', label: 'POP3 연결 테스트' } },
