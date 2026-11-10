@@ -16,6 +16,8 @@ services:
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
+      - key: TZ
+        value: Asia/Seoul        # 발송·수신 시각을 한국 시간으로 기록
       - key: NODE_VERSION
         value: "26"
       - key: DATA_DIR

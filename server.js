@@ -66,6 +66,7 @@ app.use((err, req, res, next) => {
 });
 
 seedIfEmpty();
+require('./src/services/inbox').startPolling();   // hiworks POP3 자동 수신 (회신·반송 반영)
 
 const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, () => {

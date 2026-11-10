@@ -10,6 +10,7 @@ const { parseWorkbook, toWorkbookBuffer } = require('../services/excel');
 const { fetchSheetCsv } = require('../services/sheets');
 const mailer = require('../services/mailer');
 const collectors = require('../services/collectors');
+const inbox = require('../services/inbox');
 
 const router = express.Router();
 const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
@@ -539,6 +540,11 @@ const SETTING_FIELDS = [
   { key: 'MAIL_FROM', group: 'smtp', label: '공식 발송 메일 주소', secret: false },
   { key: 'MAIL_FROM_NAME', group: 'smtp', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
   { key: 'MAIL_SEND_INTERVAL_MS', group: 'smtp', label: '메일 간 발송 간격 (ms)', secret: false, def: '1500' },
+  { key: 'POP3_HOST', group: 'pop3', label: 'POP3 호스트', secret: false, def: 'pop3s.hiworks.com' },
+  { key: 'POP3_PORT', group: 'pop3', label: 'POP3 포트 (SSL)', secret: false, def: '995' },
+  { key: 'POP3_USER', group: 'pop3', label: 'POP3 아이디 (비우면 SMTP 아이디 사용)', secret: false },
+  { key: 'POP3_PASS', group: 'pop3', label: 'POP3 비밀번호 (비우면 SMTP 비밀번호 사용)', secret: true },
+  { key: 'POP3_POLL_MINUTES', group: 'pop3', label: '자동 수신 간격 (분, 0이면 끔)', secret: false, def: '5' },
   { key: 'BLOCKED_SHEET_CSV', group: 'sheets', label: '영업정지 리스트 시트 CSV URL', secret: false },
   { key: 'ADVERTISER_SHEET_CSV', group: 'sheets', label: '기광고주 시트 CSV URL', secret: false },
 ];
@@ -574,11 +580,34 @@ router.post('/settings/test-naver', wrap(async (req, res) => {
   res.json({ ok: true, found: items.length, sample: items.slice(0, 5).map(i => ({ name: i.name, website: i.website })) });
 }));
 
+router.post('/settings/test-pop3', wrap(async (req, res) => {
+  const st = await inbox.verifyPop3();
+  res.json({ ok: true, ...st });
+}));
+
 router.post('/settings/test-sheet', wrap(async (req, res) => {
   const which = req.body.which === 'advertisers' ? 'ADVERTISER_SHEET_CSV' : 'BLOCKED_SHEET_CSV';
   const rows = await fetchSheetCsv(req.body.url || getConfig(which));
   res.json({ ok: true, rows: rows.length, header: rows[0] || [] });
 }));
+
+// ---------- 수신함 (POP3) ----------
+router.get('/inbox', (req, res) => {
+  const { kind = '', q = '', page = 1, size = 50 } = req.query;
+  const where = [], params = [];
+  if (kind) { where.push('kind = ?'); params.push(kind); }
+  if (q) { where.push('(from_email LIKE ? OR from_name LIKE ? OR subject LIKE ? OR company_name LIKE ?)'); params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`); }
+  const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM inbox ${w}`).get(...params).n;
+  const limit = Math.min(200, Number(size) || 50);
+  const rows = db.prepare(`SELECT * FROM inbox ${w} ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?`).all(...params, limit, (Math.max(1, Number(page)) - 1) * limit);
+  const counts = db.prepare("SELECT kind, COUNT(*) AS n FROM inbox GROUP BY kind").all().reduce((o, r) => { o[r.kind] = r.n; return o; }, {});
+  res.json({ total, rows, counts, status: inbox.inboxStatus() });
+});
+router.post('/inbox/fetch', wrap(async (req, res) => {
+  res.json(await inbox.fetchInbox());
+}));
+router.delete('/inbox/:id', (req, res) => { db.prepare('DELETE FROM inbox WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
 
 // ---------- 백업 / 복원 ----------
 router.get('/backup', (req, res) => {

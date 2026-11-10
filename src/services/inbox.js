@@ -1,0 +1,214 @@
+// 수신 메일 처리: hiworks POP3로 받은 편지함을 읽어 회신·반송을 발송내역에 반영
+const { simpleParser } = require('mailparser');
+const { db, getConfig, setSetting, getSetting, normalizeEmail, splitEmails } = require('../db');
+const { Pop3 } = require('./pop3');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uidl TEXT UNIQUE,
+  from_email TEXT DEFAULT '',
+  from_name TEXT DEFAULT '',
+  subject TEXT DEFAULT '',
+  received_at TEXT DEFAULT '',
+  snippet TEXT DEFAULT '',
+  kind TEXT DEFAULT 'other',        -- reply | bounce | other
+  send_id INTEGER,
+  campaign_id INTEGER,
+  company_name TEXT DEFAULT '',
+  inquiry_id INTEGER,
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_kind ON inbox(kind);
+CREATE TABLE IF NOT EXISTS inbox_seen (uidl TEXT PRIMARY KEY);
+`);
+
+const FIRST_RUN_KEEP = 100;   // 최초 연결 시 최근 N통만 읽고 그 이전 메일은 건너뜀
+const MAX_PER_RUN = 200;
+
+function receiveConfig() {
+  const user = getConfig('POP3_USER') || getConfig('SMTP_USER');
+  const pass = getConfig('POP3_PASS') || getConfig('SMTP_PASS');
+  const poll = getConfig('POP3_POLL_MINUTES');
+  return {
+    host: getConfig('POP3_HOST') || 'pop3s.hiworks.com',
+    port: Number(getConfig('POP3_PORT') || 995),
+    user, pass,
+    pollMinutes: poll === '' ? 5 : Number(poll),
+    configured: !!(user && pass),
+  };
+}
+
+function explainPop3Error(e) {
+  const msg = String((e && e.message) || e);
+  if (/AUTH|Access denied|authentication|password|permission/i.test(msg)) {
+    return '수신 인증 실패: 하이웍스가 아이디/비밀번호를 거부했습니다. 하이웍스 메일 > 환경설정에서 POP3/SMTP를 "사용"으로 켜고, '
+      + 'OTP 로그인을 쓰는 계정은 "메일 전용 비밀번호"를 발급해 입력해 주세요. (서버 응답: ' + msg.slice(0, 140) + ')';
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|시간 초과|EAI_AGAIN/i.test(msg)) {
+    return '수신 서버 연결 실패: 호스트/포트(pop3s.hiworks.com, 995)를 확인해 주세요. (' + msg.slice(0, 120) + ')';
+  }
+  return msg;
+}
+
+function toLocal(d) {
+  const t = d instanceof Date && !isNaN(d) ? d : new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}`;
+}
+
+function isBounce(fromEmail, subject) {
+  return /mailer-daemon|postmaster|mail delivery/i.test(fromEmail)
+    || /undeliver|delivery status notification|returned mail|failure notice|delivery failure|반송|배달되지|전송 실패|발송 실패/i.test(subject || '');
+}
+
+// 한 통 처리 → inbox 행 삽입, 회신/반송을 발송내역에 반영
+function processMessage(uidl, parsed, ownAddress) {
+  const fromObj = (parsed.from && parsed.from.value && parsed.from.value[0]) || {};
+  const fromEmail = normalizeEmail(fromObj.address || '');
+  const fromName = fromObj.name || '';
+  const subject = (parsed.subject || '').slice(0, 300);
+  const text = (parsed.text || (parsed.html ? String(parsed.html).replace(/<[^>]+>/g, ' ') : '') || '').trim();
+  const snippet = text.replace(/\s+/g, ' ').slice(0, 500);
+  const received = toLocal(parsed.date);
+
+  let kind = 'other', sendId = null, campaignId = null, company = '', inquiryId = null;
+  const findSend = db.prepare("SELECT * FROM sends WHERE email = ? AND status = 'sent' ORDER BY id DESC LIMIT 1");
+
+  if (isBounce(fromEmail, subject)) {
+    kind = 'bounce';
+    // 반송 본문에 적힌 수신자 주소 중 우리가 보낸 주소를 찾아 실패 처리
+    for (const addr of splitEmails(text + ' ' + subject)) {
+      if (addr === ownAddress) continue;
+      const s = findSend.get(addr);
+      if (!s) continue;
+      sendId = s.id; campaignId = s.campaign_id; company = s.company_name;
+      db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run('반송: ' + subject.slice(0, 120), s.id);
+      db.prepare('UPDATE campaigns SET sent = MAX(sent - 1, 0), failed = failed + 1 WHERE id = ?').run(s.campaign_id);
+      break;
+    }
+  } else if (fromEmail && fromEmail !== ownAddress) {
+    const s = findSend.get(fromEmail);
+    // 우리가 보낸 뒤에 온 메일만 회신으로 인정
+    if (s && (!s.sent_at || received >= s.sent_at)) {
+      kind = 'reply';
+      sendId = s.id; campaignId = s.campaign_id; company = s.company_name;
+      if (s.reply_status === '미응답') {
+        db.prepare("UPDATE sends SET reply_status = '회신', reply_memo = ?, replied_at = ? WHERE id = ?")
+          .run(('자동 반영: ' + subject).slice(0, 200), received, s.id);
+      }
+      const r = db.prepare("INSERT INTO inquiries(type, company, name, email, industry, message, source, status) VALUES ('회신', ?, ?, ?, ?, ?, 'mail', '신규')")
+        .run(company || fromName, fromName, fromEmail, s.industry || '', `[${subject}]\n${snippet}`);
+      inquiryId = Number(r.lastInsertRowid);
+    }
+  }
+
+  db.prepare(`INSERT OR IGNORE INTO inbox(uidl, from_email, from_name, subject, received_at, snippet, kind, send_id, campaign_id, company_name, inquiry_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(uidl, fromEmail, fromName, subject, received, snippet, kind, sendId, campaignId, company, inquiryId);
+  return kind;
+}
+
+let running = false;
+async function fetchInbox() {
+  if (running) return { skipped: true, message: '이미 수신 확인이 진행 중입니다.' };
+  const cfg = receiveConfig();
+  if (!cfg.configured) throw new Error('수신 계정이 설정되지 않았습니다. 관리 > API 관리에서 계정/비밀번호를 등록해 주세요.');
+  running = true;
+  const client = new Pop3({ host: cfg.host, port: cfg.port });
+  const result = { total: 0, fetched: 0, replies: 0, bounces: 0, others: 0, skippedOld: 0 };
+  try {
+    await client.connect();
+    await client.login(cfg.user, cfg.pass);
+    const list = await client.uidl();
+    result.total = list.length;
+    const seen = new Set(db.prepare('SELECT uidl FROM inbox_seen').all().map((r) => r.uidl));
+    const markSeen = db.prepare('INSERT OR IGNORE INTO inbox_seen(uidl) VALUES (?)');
+    let fresh = list.filter((m) => !seen.has(m.uidl));
+    if (seen.size === 0 && fresh.length > FIRST_RUN_KEEP) {
+      // 최초 연결: 오래된 메일은 읽지 않고 건너뜀
+      const old = fresh.slice(0, fresh.length - FIRST_RUN_KEEP);
+      db.prepare('BEGIN').run();
+      for (const m of old) markSeen.run(m.uidl);
+      db.prepare('COMMIT').run();
+      result.skippedOld = old.length;
+      fresh = fresh.slice(-FIRST_RUN_KEEP);
+    }
+    fresh = fresh.slice(-MAX_PER_RUN);
+    const own = normalizeEmail(cfg.user);
+    for (const m of fresh) {
+      try {
+        const raw = await client.top(m.n, 200);
+        const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextLinks: true });
+        const kind = processMessage(m.uidl, parsed, own);
+        result.fetched++;
+        if (kind === 'reply') result.replies++; else if (kind === 'bounce') result.bounces++; else result.others++;
+      } catch (e) {
+        if (client.error) throw e;          // 연결이 끊긴 경우 중단
+        console.error('[inbox] 메일 처리 실패', m.uidl, e.message);
+      }
+      markSeen.run(m.uidl);
+    }
+    await client.quit();
+    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
+    setSetting('INBOX_LAST_RESULT', `정상 · 받은편지함 ${result.total}통 중 새 메일 ${result.fetched}통 (회신 ${result.replies}, 반송 ${result.bounces})`);
+    return result;
+  } catch (e) {
+    try { if (client.socket) client.socket.destroy(); } catch { /* noop */ }
+    const msg = explainPop3Error(e);
+    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
+    setSetting('INBOX_LAST_RESULT', '실패 · ' + msg);
+    throw new Error(msg);
+  } finally {
+    running = false;
+  }
+}
+
+// 로그인만 확인 (API 관리 > 연결 테스트)
+async function verifyPop3() {
+  const cfg = receiveConfig();
+  if (!cfg.configured) throw new Error('수신 계정이 설정되지 않았습니다.');
+  const client = new Pop3({ host: cfg.host, port: cfg.port, timeout: 15000 });
+  try {
+    await client.connect();
+    await client.login(cfg.user, cfg.pass);
+    const st = await client.stat();
+    await client.quit();
+    return st;
+  } catch (e) {
+    try { if (client.socket) client.socket.destroy(); } catch { /* noop */ }
+    throw new Error(explainPop3Error(e));
+  }
+}
+
+function inboxStatus() {
+  const cfg = receiveConfig();
+  return {
+    host: cfg.host, port: cfg.port, user: cfg.user, configured: cfg.configured, pollMinutes: cfg.pollMinutes,
+    lastCheck: getSetting('INBOX_LAST_CHECK', ''), lastResult: getSetting('INBOX_LAST_RESULT', ''),
+  };
+}
+
+// 주기적 자동 수신 (설정된 분 간격, 0이면 끔)
+function startPolling() {
+  // 같은 계정/비밀번호로 인증이 거부되면 설정이 바뀔 때까지 자동 재시도하지 않음 (계정 잠금 방지)
+  let authFailedKey = '';
+  const tick = async () => {
+    const cfg = receiveConfig();
+    const wait = Math.max(1, cfg.pollMinutes || 5) * 60 * 1000;
+    const key = cfg.user + '\n' + cfg.pass;
+    if (cfg.configured && cfg.pollMinutes > 0 && key !== authFailedKey) {
+      try { await fetchInbox(); authFailedKey = ''; }
+      catch (e) {
+        if (/인증 실패/.test(e.message)) authFailedKey = key;
+        console.error('[inbox]', String(e.message).slice(0, 160));
+      }
+    }
+    const t = setTimeout(tick, wait);
+    if (t.unref) t.unref();
+  };
+  const first = setTimeout(tick, 20 * 1000);
+  if (first.unref) first.unref();
+}
+
+module.exports = { fetchInbox, verifyPop3, inboxStatus, receiveConfig, startPolling, processMessage };

@@ -375,13 +375,15 @@
   // =====================================================================
   routes.mail = async (sub) => {
     $('#pageTitle').textContent = '메일 발송';
-    const tab = sub === 'newsletter' ? 'newsletter' : sub === 'history' ? 'history' : 'reference';
+    const tab = ['newsletter', 'history', 'inbox'].includes(sub) ? sub : 'reference';
     $('#content').innerHTML = `<div class="tabs">
       <button class="tab ${tab === 'reference' ? 'active' : ''}" data-t="reference">레퍼런스 발송</button>
       <button class="tab ${tab === 'newsletter' ? 'active' : ''}" data-t="newsletter">뉴스레터 발송</button>
-      <button class="tab ${tab === 'history' ? 'active' : ''}" data-t="history">발송내역</button></div><div id="mailBody"></div>`;
+      <button class="tab ${tab === 'history' ? 'active' : ''}" data-t="history">발송내역</button>
+      <button class="tab ${tab === 'inbox' ? 'active' : ''}" data-t="inbox">수신함</button></div><div id="mailBody"></div>`;
     $$('.tab').forEach(b => b.onclick = () => { location.hash = '#/mail/' + b.dataset.t; });
     if (tab === 'history') return renderHistory($('#mailBody'));
+    if (tab === 'inbox') return renderInbox($('#mailBody'));
     return renderCompose($('#mailBody'), tab);
   };
 
@@ -482,6 +484,49 @@
     };
   }
 
+  // 수신함: hiworks POP3로 받은 메일 (회신 · 반송 자동 반영)
+  async function renderInbox(container) {
+    const state = { kind: '', q: '', page: 1, size: 50 };
+    const kindTag = (k) => ({ reply: tag('회신', 'ok'), bounce: tag('반송', 'bad'), other: tag('기타') }[k] || tag(k));
+    const draw = async () => {
+      const d = await api(`/inbox?kind=${state.kind}&q=${encodeURIComponent(state.q)}&page=${state.page}&size=${state.size}`);
+      const st = d.status;
+      const failed = /^실패/.test(st.lastResult || '');
+      container.innerHTML = `
+        <div class="note ${failed ? 'warn' : ''}"><b>${esc(st.user || '수신 계정 미설정')}</b> 받은편지함을 ${st.pollMinutes > 0 ? `${st.pollMinutes}분마다 자동으로` : '수동으로만'} 확인합니다 (${esc(st.host)}:${st.port}).
+          발송한 업체가 회신하면 발송내역의 회신 상태가 <b>회신</b>으로 바뀌고 <a href="#/manage/inquiries">고객 관리</a>에 신규 건으로 등록됩니다. 반송 메일은 해당 발송 건을 실패로 표시합니다.<br>
+          <span class="small">마지막 확인: ${esc(st.lastCheck || '없음')} · ${esc(st.lastResult || '아직 확인하지 않았습니다.')}</span>
+          ${failed ? '<div class="small" style="margin-top:4px">계정/비밀번호는 <a href="#/manage/api">관리 › API 관리</a>에서 수정할 수 있습니다.</div>' : ''}</div>
+        <div class="grid grid-4 mb">
+          <div class="kpi"><div class="label">회신</div><div class="value" style="color:var(--ok)">${fmt(d.counts.reply)}</div></div>
+          <div class="kpi"><div class="label">반송</div><div class="value" style="color:var(--bad)">${fmt(d.counts.bounce)}</div></div>
+          <div class="kpi"><div class="label">기타 수신</div><div class="value">${fmt(d.counts.other)}</div></div>
+          <div class="kpi"><div class="label">수신 확인</div><div class="value" style="font-size:14px;margin-top:10px"><button class="btn btn-sm btn-primary" id="ibFetch">지금 수신 확인</button></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>수신 메일 <span class="muted small">총 ${fmt(d.total)}건</span></h2>
+            <div class="inline"><select class="select" id="ibKind" style="width:120px"><option value="">전체</option><option value="reply" ${state.kind === 'reply' ? 'selected' : ''}>회신</option><option value="bounce" ${state.kind === 'bounce' ? 'selected' : ''}>반송</option><option value="other" ${state.kind === 'other' ? 'selected' : ''}>기타</option></select>
+            <input class="input" id="ibQ" style="width:200px" placeholder="보낸사람/제목 검색" value="${esc(state.q)}"><button class="btn btn-sm" id="ibSearch">검색</button></div></div>
+          <div class="table-wrap"><table><thead><tr><th>수신일시</th><th>구분</th><th>보낸사람</th><th>업체</th><th>제목</th><th>내용</th><th></th></tr></thead>
+          <tbody>${d.rows.length ? d.rows.map(r => `<tr><td class="small">${dt(r.received_at)}</td><td>${kindTag(r.kind)}</td><td class="small"><b>${esc(r.from_name || '')}</b><br>${esc(r.from_email)}</td><td>${esc(r.company_name || '-')}</td><td><span class="ellipsis" style="max-width:240px" title="${esc(r.subject)}">${esc(r.subject)}</span></td><td class="small"><span class="ellipsis" style="max-width:300px" title="${esc(r.snippet)}">${esc(r.snippet)}</span></td><td class="inline">${r.campaign_id ? `<button class="btn btn-xs" data-camp="${r.campaign_id}">발송내역</button>` : ''}<button class="btn btn-xs btn-danger" data-del="${r.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="7" class="empty">수신된 메일이 없습니다. "지금 수신 확인"을 눌러 보세요.</td></tr>'}</tbody></table></div>
+          <div class="pager"><span>${fmt(d.total ? (state.page - 1) * state.size + 1 : 0)}–${fmt(Math.min(state.page * state.size, d.total))} / ${fmt(d.total)}</span><span class="inline"><button class="btn btn-xs" id="ibPrev" ${state.page <= 1 ? 'disabled' : ''}>이전</button><button class="btn btn-xs" id="ibNext" ${state.page * state.size >= d.total ? 'disabled' : ''}>다음</button></span></div>
+        </div>`;
+      $('#ibFetch', container).onclick = async () => {
+        const b = $('#ibFetch', container); b.disabled = true; b.textContent = '확인 중…';
+        try { const r = await api('/inbox/fetch', { method: 'POST', body: {} }); toast(r.skipped ? r.message : `새 메일 ${r.fetched}통 (회신 ${r.replies}, 반송 ${r.bounces})`, 'ok'); } catch (e) { toast(e.message, 'bad'); }
+        draw();
+      };
+      $('#ibSearch', container).onclick = () => { state.kind = $('#ibKind', container).value; state.q = $('#ibQ', container).value; state.page = 1; draw(); };
+      $('#ibKind', container).onchange = () => $('#ibSearch', container).click();
+      $('#ibQ', container).onkeydown = e => { if (e.key === 'Enter') $('#ibSearch', container).click(); };
+      $('#ibPrev', container).onclick = () => { state.page--; draw(); };
+      $('#ibNext', container).onclick = () => { state.page++; draw(); };
+      $$('[data-camp]', container).forEach(b => b.onclick = () => openCampaign(b.dataset.camp, draw));
+      $$('[data-del]', container).forEach(b => b.onclick = async () => { await api('/inbox/' + b.dataset.del, { method: 'DELETE' }); draw(); });
+    };
+    await draw();
+  }
+
   async function renderHistory(container) {
     let kind = '';
     const draw = async () => {
@@ -544,12 +589,13 @@
           <div class="note warn" style="margin-top:12px">
             <b>hiworks 연결이 "인증 실패(535)"로 실패할 때 확인 순서</b> (서버 주소·포트는 정상이고 하이웍스가 계정을 거부하는 상태)
             <ol style="margin:6px 0 0 18px;padding:0;line-height:1.8">
-              <li>하이웍스 웹메일 로그인 → <b>메일 › 환경설정 › 기본 설정 › POP3/SMTP 설정</b>을 <b>사용</b>으로 변경 (계정 생성 시 기본값은 "사용 안함").</li>
-              <li>같은 화면의 <b>허용 국가 설정</b>에 <b>싱가포르</b>를 추가하거나 "모든 국가 허용"으로 설정 — 이 사이트는 Render 싱가포르 서버에서 메일을 보냅니다.</li>
-              <li><b>메일 전용 비밀번호</b>를 만든 계정이면 로그인 비밀번호 대신 그 전용 비밀번호를 SMTP 비밀번호에 입력해야 합니다. (2단계 인증 사용 시에도 전용 비밀번호 필요)</li>
-              <li>SMTP 아이디는 <b>전체 메일 주소</b>(contact@weplatform.kr), 호스트 smtps.hiworks.com, 포트 465, SSL/TLS true.</li>
+              <li>하이웍스에 <b>contact@weplatform.kr 계정으로 로그인</b> → 메일 › 환경설정 › <b>메일 프로그램 환경 설정 안내</b> 화면에서 <b>메일 전용 비밀번호 설정</b>을 눌러 비밀번호를 만듭니다. OTP 로그인을 쓰는 계정은 하이웍스 비밀번호가 아니라 이 <b>메일 전용 비밀번호</b>만 통과됩니다.</li>
+              <li>같은 메뉴의 <b>POP3/SMTP 설정</b>을 <b>사용</b>으로 켜고, <b>허용 국가</b>에 <b>싱가포르</b>(이 사이트의 서버 위치)를 포함합니다.</li>
+              <li>아래 <b>SMTP 비밀번호</b> 칸에 그 메일 전용 비밀번호를 입력하고 저장 → SMTP · POP3 연결 테스트를 누릅니다. 아이디는 전체 메일 주소(contact@weplatform.kr)입니다.</li>
+              <li>서버: 보내는 메일 smtps.hiworks.com : 465 (SSL), 받는 메일 pop3s.hiworks.com : 995 (SSL).</li>
             </ol>
           </div>` },
+        { id: 'pop3', title: 'hiworks POP3 (메일 수신)', sub: '받은편지함을 읽어 회신·반송을 자동 반영 — 아이디/비밀번호를 비우면 SMTP 계정을 그대로 사용', test: { id: 'testPop3', label: 'POP3 연결 테스트' } },
         { id: 'sheets', title: '구글 시트 연동', sub: '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', test: { id: 'testSheet', label: '시트 연결 테스트' } },
       ];
       const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', 'bad');
@@ -578,6 +624,7 @@
       };
       $('#testNaver', container).onclick = () => runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(s => s.name).join(', ')})`; });
       $('#testSmtp', container).onclick = () => runTest('testSmtp', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return '연결·인증 성공'; });
+      $('#testPop3', container).onclick = () => runTest('testPop3', async () => { const r = await api('/settings/test-pop3', { method: 'POST', body: {} }); return `로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
       $('#testSheet', container).onclick = () => runTest('testSheet', async () => { const a = await api('/settings/test-sheet', { method: 'POST', body: { which: 'blocked' } }); const b = await api('/settings/test-sheet', { method: 'POST', body: { which: 'advertisers' } }); return `영업정지 시트 ${fmt(a.rows)}행 · 기광고주 시트 ${fmt(b.rows)}행 읽기 성공`; });
     };
     await draw();
