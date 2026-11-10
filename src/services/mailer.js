@@ -118,12 +118,13 @@ function explainSmtpError(e) {
   if (/535|authentication failed|Access denied|Invalid login/i.test(msg)) {
     return '인증 실패(535): 서버 연결은 정상이지만 hiworks가 아이디/비밀번호를 거부했습니다. '
       + '① 하이웍스 메일 > 환경설정 > 기본 설정 > POP3/SMTP 설정이 "사용"인지 '
-      + (viaRelay ? '② 허용 국가 설정이 있다면 "모든 국가 허용"인지 (중계 서버는 Cloudflare의 해외 IP로 접속합니다) '
+      + (viaRelay ? '② 허용 국가 설정이 있다면 대한민국이 포함되는지 (중계 서버는 서울 리전에서 접속합니다) '
         : '② 허용 국가 설정에 싱가포르(Render 서버 위치)가 포함되는지 ')
       + '③ 메일 전용 비밀번호를 만든 계정이면 로그인 비밀번호 대신 전용 비밀번호를 입력했는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
   if (e && e.relay === 'connect') {
-    return '중계 서버가 하이웍스에 연결하지 못했습니다: ' + msg.slice(0, 160);
+    return '중계 서버가 하이웍스에 연결하지 못했습니다: ' + msg.slice(0, 160)
+      + ' — 하이웍스는 해외 IP 접속을 받지 않습니다. relay/wrangler.toml의 서울 리전 실행 설정([placement])이 배포되어 있는지 확인해 주세요.';
   }
   if (viaRelay) return '발송 실패 (' + e.relay + (code ? ' ' + code : '') + '): ' + msg.slice(0, 300);
   if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || /timed? ?out|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg)) {
