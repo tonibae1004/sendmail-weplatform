@@ -9,7 +9,8 @@ const COLUMN_ALIASES = {
   industry: ['업종', '대분류', '카테고리', '대카테고리', 'industry', 'category'],
   category_mid: ['중분류', '중카테고리', '중'],
   category_sub: ['소분류', '소카테고리', '소'],
-  note: ['특이사항', '비고', '메모', 'note', '담당자', '설명'],
+  contact_name: ['담당자', '담당자명', '담당자 이름', '담당', '성함', 'contact', 'contact name'],
+  note: ['특이사항', '비고', '메모', 'note', '설명'],
   platform: ['플랫폼', 'platform', '채널'],
   reason: ['사유', '이유', 'reason'],
 };
@@ -69,6 +70,7 @@ function parseWorkbook(buffer, opts = {}) {
         website: pick('website', hasHeader ? undefined : 1),
         email: pick('email', hasHeader ? undefined : 2),
         phone: pick('phone', hasHeader ? undefined : 3),
+        contact_name: pick('contact_name'),
         industry: pick('industry'),
         category_mid: pick('category_mid'),
         category_sub: pick('category_sub'),

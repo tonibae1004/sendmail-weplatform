@@ -6,6 +6,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["server.js"],
       "port": 3000
+    },
+    {
+      "name": "weplatform-demo",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["-e", "process.env.PORT='3100';process.env.DATA_DIR=require('path').join(require('os').tmpdir(),'wp-demo');process.env.POP3_POLL_MINUTES='0';process.env.MAIL_RELAY_URL='';require('./server.js')"],
+      "port": 3100
     }
   ]
 }

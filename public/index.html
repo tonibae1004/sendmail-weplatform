@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>위플랫폼 영업 자동화</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
-<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/app.css?v=20261111">
 </head>
 <body>
 <div class="layout">
@@ -20,7 +20,7 @@
     <nav class="nav">
       <a class="nav-item" href="#/dashboard" data-route="dashboard"><span class="ico">▦</span>대시보드</a>
       <a class="nav-item" href="#/collect" data-route="collect"><span class="ico">⌕</span>DB수집</a>
-      <a class="nav-item" href="#/references" data-route="references"><span class="ico">▤</span>레퍼런스</a>
+      <a class="nav-item" href="#/references" data-route="references"><span class="ico">▤</span>1차 컨택</a>
       <a class="nav-item" href="#/mail" data-route="mail"><span class="ico">✉</span>메일 발송</a>
       <div class="nav-group">
         <a class="nav-item" href="#/manage/blocked" data-route="manage"><span class="ico">⚙</span>관리</a>
@@ -35,7 +35,7 @@
       </div>
     </nav>
     <div class="sidebar-foot">
-      <div class="smtp-pill" id="smtpPill">SMTP 확인 중…</div>
+      <div class="smtp-pill" id="smtpPill">메일 계정 확인 중…</div>
       <button class="btn btn-ghost btn-sm" id="logoutBtn">로그아웃</button>
     </div>
   </aside>
@@ -50,6 +50,7 @@
 </div>
 <div id="modalRoot"></div>
 <div id="toastRoot"></div>
-<script src="/assets/app.js"></script>
+<script src="/assets/sales.js?v=20261111"></script>
+<script src="/assets/app.js?v=20261111"></script>
 </body>
 </html>

@@ -13,6 +13,7 @@ const collectors = require('../services/collectors');
 const inbox = require('../services/inbox');
 
 const router = express.Router();
+router.use(require('./sales'));   // 세일즈 현황(대시보드·주차 일정·DB 현황·본문 양식) + 스키마 보강
 const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
 const docUpload = multer({
   storage: multer.diskStorage({
@@ -136,8 +137,8 @@ router.post('/companies/import', memUpload.single('file'), wrap(async (req, res)
   const platform = req.body.platform || '';
   const useSheetAsIndustry = req.body.sheetAsIndustry === '1';
   const exists = db.prepare("SELECT id FROM companies WHERE (email <> '' AND email = ?) OR (lower(replace(name,' ','')) = ? AND domain = ?)");
-  const insert = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, email, phone, note, platform, source)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'excel')`);
+  const insert = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, email, phone, note, platform, contact_name, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'excel')`);
   let added = 0, dup = 0;
   const run = db.prepare('BEGIN'); run.run();
   try {
@@ -149,7 +150,7 @@ router.post('/companies/import', memUpload.single('file'), wrap(async (req, res)
       const key = (r.name || '').replace(/\s+/g, '').toLowerCase();
       if (exists.get(email, key, domain)) { dup++; continue; }
       const note = [r.note, emails.length > 1 ? `추가 이메일: ${emails.slice(1).join(', ')}` : ''].filter(Boolean).join(' / ');
-      insert.run(r.name || email || domain, r.website || '', domain, industry, r.category_mid || defMid, r.category_sub || defSub, email, r.phone || '', note, r.platform || platform);
+      insert.run(r.name || email || domain, r.website || '', domain, industry, r.category_mid || defMid, r.category_sub || defSub, email, r.phone || '', note, r.platform || platform, r.contact_name || '');
       added++;
     }
     db.prepare('COMMIT').run();
@@ -248,8 +249,14 @@ function buildRecipients(b) {
     const where = ["email <> ''"], params = [];
     if (b.industry) { where.push('industry = ?'); params.push(b.industry); }
     if (b.platform) { where.push('platform = ?'); params.push(b.platform); }
-    for (const c of db.prepare(`SELECT id, name, website, email, industry FROM companies WHERE ${where.join(' AND ')}`).all(...params)) {
-      list.push({ company_id: c.id, name: c.name, website: c.website, email: c.email, industry: c.industry });
+    for (const c of db.prepare(`SELECT id, name, website, email, industry, contact_name FROM companies WHERE ${where.join(' AND ')}`).all(...params)) {
+      list.push({ company_id: c.id, name: c.name, website: c.website, email: c.email, industry: c.industry, contact_name: c.contact_name || '' });
+    }
+  }
+  // 뉴스레터 수신에 동의한 컨택 업체
+  if (b.includeConsented) {
+    for (const s of db.prepare("SELECT email, MAX(company_name) AS name, MAX(contact_name) AS contact_name, MAX(industry) AS industry FROM sends WHERE newsletter_consent = 1 GROUP BY email").all()) {
+      list.push({ name: s.name, email: s.email, industry: s.industry || b.industry || '', contact_name: s.contact_name || '' });
     }
   }
   if (b.target === 'advertisers' || b.target === 'both' || b.includeAdvertisers) {
@@ -532,14 +539,18 @@ router.delete('/inquiries/:id', (req, res) => { db.prepare('DELETE FROM inquirie
 const SETTING_FIELDS = [
   { key: 'NAVER_CLIENT_ID', group: 'naver', label: '네이버 Client ID', secret: false },
   { key: 'NAVER_CLIENT_SECRET', group: 'naver', label: '네이버 Client Secret', secret: true },
+  { key: 'MAIL_PROVIDER', group: 'mail', label: '사용할 발신·수신 계정 (gmail 또는 hiworks)', secret: false, def: 'gmail' },
+  { key: 'GMAIL_USER', group: 'gmail', label: 'Gmail 계정 (SMTP_USER)', secret: false },
+  { key: 'GMAIL_APP_PASSWORD', group: 'gmail', label: 'Gmail 앱 비밀번호 (SMTP_PASS)', secret: true },
+  { key: 'MAIL_REPLY_TO', group: 'mail', label: '회신 받을 주소 (비우면 Gmail 계정으로 회신 수신)', secret: false },
   { key: 'SMTP_HOST', group: 'smtp', label: 'SMTP 호스트', secret: false, def: 'smtps.hiworks.com' },
   { key: 'SMTP_PORT', group: 'smtp', label: 'SMTP 포트', secret: false, def: '465' },
   { key: 'SMTP_SECURE', group: 'smtp', label: 'SSL/TLS 사용 (true/false)', secret: false, def: 'true' },
   { key: 'SMTP_USER', group: 'smtp', label: '하이웍스 로그인 계정 (메일 주소)', secret: false },
   { key: 'SMTP_PASS', group: 'smtp', label: '메일 전용 비밀번호', secret: true },
-  { key: 'MAIL_FROM', group: 'smtp', label: '공식 발송 메일 주소 (수신자에게 보이는 주소)', secret: false },
-  { key: 'MAIL_FROM_NAME', group: 'smtp', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
-  { key: 'MAIL_SEND_INTERVAL_MS', group: 'smtp', label: '메일 간 발송 간격 (ms)', secret: false, def: '1500' },
+  { key: 'MAIL_FROM', group: 'mail', label: '공식 발송 메일 주소 (수신자에게 보이는 주소)', secret: false },
+  { key: 'MAIL_FROM_NAME', group: 'mail', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
+  { key: 'MAIL_SEND_INTERVAL_MS', group: 'mail', label: '메일 간 발송 간격 (ms)', secret: false, def: '1500' },
   { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (비우면 SMTP 직접 접속)', secret: false, def: 'https://weplatform-mail-relay.<계정>.workers.dev' },
   { key: 'MAIL_RELAY_SECRET', group: 'relay', label: '중계 비밀키 (Worker의 RELAY_SECRET과 동일)', secret: true },
   { key: 'POP3_HOST', group: 'pop3', label: 'POP3 호스트', secret: false, def: 'pop3s.hiworks.com' },
@@ -613,7 +624,7 @@ router.delete('/inbox/:id', (req, res) => { db.prepare('DELETE FROM inbox WHERE 
 
 // ---------- 백업 / 복원 ----------
 router.get('/backup', (req, res) => {
-  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs'];
+  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates'];
   const out = { exported_at: new Date().toISOString(), tables: {} };
   for (const t of tables) out.tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
   res.setHeader('Content-Disposition', `attachment; filename="weplatform_backup_${new Date().toISOString().slice(0, 10)}.json"`);
@@ -622,7 +633,7 @@ router.get('/backup', (req, res) => {
 router.post('/restore', memUpload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: '백업 파일을 첨부해 주세요.' });
   const data = JSON.parse(req.file.buffer.toString('utf8'));
-  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs'];
+  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates'];
   let restored = 0;
   db.prepare('BEGIN').run();
   try {

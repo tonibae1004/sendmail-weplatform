@@ -29,6 +29,14 @@ services:
         value: weplatform01
       - key: ADMIN_PASSWORD
         sync: false          # 대시보드에서 직접 입력
+      # ---- 발신·수신 계정: Gmail 사용 (하이웍스 값은 아래에 보관만 하고 보류) ----
+      - key: MAIL_PROVIDER
+        value: gmail             # gmail | hiworks
+      - key: GMAIL_USER
+        value: we.veryjiny@gmail.com
+      - key: GMAIL_APP_PASSWORD
+        sync: false          # Gmail 16자리 앱 비밀번호 — 대시보드에서 직접 입력
+      # ---- 하이웍스 (보류) ----
       - key: SMTP_HOST
         value: smtps.hiworks.com
       - key: SMTP_PORT
@@ -54,6 +62,6 @@ services:
       - key: MAIL_RELAY_SECRET
         sync: false
       - key: NAVER_CLIENT_ID
-        sync: false
+        value: ZShEASHiyQbq9rfvCGKa
       - key: NAVER_CLIENT_SECRET
         sync: false

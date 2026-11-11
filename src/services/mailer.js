@@ -3,17 +3,31 @@ const nodemailer = require('nodemailer');
 const path = require('path');
 const { db, UPLOAD_DIR, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
 
+// 사용할 메일 계정: gmail | hiworks  (MAIL_PROVIDER가 없으면 Gmail 계정이 등록돼 있을 때 gmail)
+function mailProvider() {
+  const p = String(getConfig('MAIL_PROVIDER') || '').trim().toLowerCase();
+  if (p === 'gmail' || p === 'hiworks') return p;
+  return getConfig('GMAIL_USER') ? 'gmail' : 'hiworks';
+}
+
 // SMTP 설정: 관리 > API 관리(DB) 우선, 없으면 환경변수
 function smtpConfig() {
-  const user = getConfig('SMTP_USER');
+  const provider = mailProvider();
+  const gmail = provider === 'gmail';
+  const user = gmail ? getConfig('GMAIL_USER') : getConfig('SMTP_USER');
+  const from = getConfig('MAIL_FROM') || user;
   return {
-    host: getConfig('SMTP_HOST') || 'smtps.hiworks.com',
-    port: Number(getConfig('SMTP_PORT') || 465),
-    secure: String(getConfig('SMTP_SECURE') || 'true') === 'true',
+    provider,
+    host: gmail ? 'smtp.gmail.com' : (getConfig('SMTP_HOST') || 'smtps.hiworks.com'),
+    port: gmail ? 465 : Number(getConfig('SMTP_PORT') || 465),
+    secure: gmail ? true : String(getConfig('SMTP_SECURE') || 'true') === 'true',
     user,
-    pass: getConfig('SMTP_PASS'),
+    // Gmail 앱 비밀번호는 "abcd efgh ijkl mnop"처럼 띄어 써도 되도록 공백 제거
+    pass: gmail ? getConfig('GMAIL_APP_PASSWORD').replace(/\s+/g, '') : getConfig('SMTP_PASS'),
     fromName: getConfig('MAIL_FROM_NAME') || '위플랫폼',
-    from: getConfig('MAIL_FROM') || user,
+    from,
+    // 회신 받을 주소: 지정값 우선. Gmail로 보내면서 발송 주소가 다르면 회신이 Gmail 받은편지함으로 오게 한다
+    replyTo: getConfig('MAIL_REPLY_TO') || (gmail && user && normalizeEmail(from) !== normalizeEmail(user) ? user : ''),
     interval: Number(getConfig('MAIL_SEND_INTERVAL_MS') || 1500),
     // 중계 서버(Cloudflare Worker) — 설정되어 있으면 SMTP에 직접 접속하지 않고 HTTPS로 넘긴다
     relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
@@ -109,6 +123,7 @@ function getTransporter() {
 function smtpStatus() {
   const SMTP = smtpConfig();
   return {
+    provider: SMTP.provider, replyTo: SMTP.replyTo,
     host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval,
     configured: !!(SMTP.user && SMTP.pass),
     mode: SMTP.relayUrl ? 'relay' : 'direct', relayUrl: SMTP.relayUrl,
@@ -125,6 +140,10 @@ function explainSmtpError(e) {
   }
   if (e && e.relay === 'secret') {
     return '중계 서버 인증 실패: 사이트의 중계 비밀키(MAIL_RELAY_SECRET)가 Cloudflare Worker에 등록한 RELAY_SECRET과 다릅니다.';
+  }
+  if (mailProvider() === 'gmail' && /534|535|Username and Password not accepted|BadCredentials|Invalid login|Application-specific password/i.test(msg)) {
+    return '인증 실패(535): Gmail이 계정/비밀번호를 거부했습니다. ① Gmail 계정 주소가 정확한지 ② 비밀번호 칸에 일반 비밀번호가 아니라 16자리 "앱 비밀번호"를 넣었는지 '
+      + '③ 그 Google 계정의 2단계 인증이 켜져 있는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
   if (/535|authentication failed|Access denied|Invalid login/i.test(msg)) {
     return '인증 실패(535): 서버 연결은 정상이지만 hiworks가 아이디/비밀번호를 거부했습니다. '
@@ -162,8 +181,21 @@ function escapeHtml(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+// {{업체명}} 과 {담당자명} 두 형식 모두 치환. 한 겹 중괄호는 아는 이름일 때만 바꾸고 나머지는 그대로 둔다
 function applyTemplate(text, vars) {
-  return String(text || '').replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_, k) => (vars[k] !== undefined ? vars[k] : ''));
+  return String(text || '').replace(/\{\{\s*([^{}]+?)\s*\}\}|\{\s*([가-힣A-Za-z_]+)\s*\}/g, (m, dbl, single) => {
+    if (dbl !== undefined) return vars[dbl] !== undefined ? vars[dbl] : '';
+    return vars[single] !== undefined ? vars[single] : m;
+  });
+}
+
+// 수신자별 치환 값
+function mailVars({ company, contact, industry, sender }) {
+  return {
+    '업체명': company || '담당자', '회사명': company || '담당자', '브랜드명': company || '귀사',
+    '담당자명': contact || '담당자', '담당자': contact || '담당자',
+    '업종': industry || '', '발송자': sender || '',
+  };
 }
 
 function bodyToHtml(body, vars) {
@@ -190,8 +222,8 @@ function createCampaign({ kind, industry, document, senderName, senderEmail, sub
   const seen = new Set();
   const insertCampaign = db.prepare(`INSERT INTO campaigns(kind, industry, document_id, document_title, sender_name, sender_email, subject, body, total, status)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')`);
-  const insertSend = db.prepare(`INSERT INTO sends(campaign_id, company_id, company_name, email, industry, status, error)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const insertSend = db.prepare(`INSERT INTO sends(campaign_id, company_id, company_name, email, industry, status, error, contact_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
   const r = insertCampaign.run(kind, industry || '', document ? document.id : null, document ? document.title : '', senderName || '', senderEmail || '', subject, body || '', 0);
   const cid = Number(r.lastInsertRowid);
   let total = 0, skipped = 0;
@@ -207,10 +239,10 @@ function createCampaign({ kind, industry, document, senderName, senderEmail, sub
       if ((n && advNames.has(n)) || advEmails.has(email) || (ed && advDomains.has(ed))) reason = '기광고주';
     }
     if (reason) {
-      insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'skipped', `제외: ${reason}`);
+      insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'skipped', `제외: ${reason}`, rc.contact_name || '');
       skipped++;
     } else {
-      insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'queued', '');
+      insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'queued', '', rc.contact_name || '');
       total++;
     }
   }
@@ -236,9 +268,9 @@ async function runCampaign(cid) {
   }
   const queue = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
   const fromName = camp.sender_name || SMTP.fromName;
-  const replyTo = camp.sender_email && camp.sender_email !== SMTP.from ? camp.sender_email : undefined;
+  const replyTo = (camp.sender_email && camp.sender_email !== SMTP.from ? camp.sender_email : SMTP.replyTo) || undefined;
   for (const s of queue) {
-    const vars = { '업체명': s.company_name || '담당자', '회사명': s.company_name || '담당자', '업종': s.industry || '', '발송자': fromName };
+    const vars = mailVars({ company: s.company_name, contact: s.contact_name, industry: s.industry, sender: fromName });
     const mail = {
       from: `"${fromName}" <${SMTP.from}>`,
       to: s.email,
@@ -272,7 +304,7 @@ async function runCampaign(cid) {
 async function sendTestMail({ to, subject, body, document, senderName }) {
   const t = getTransporter();
   const SMTP = smtpConfig();
-  const vars = { '업체명': '테스트업체', '회사명': '테스트업체', '업종': '테스트', '발송자': senderName || SMTP.fromName };
+  const vars = mailVars({ company: '테스트업체', contact: '홍길동', industry: '테스트', sender: senderName || SMTP.fromName });
   try { await sendTestMailInner(t, SMTP, vars, { to, subject, body, document, senderName }); }
   catch (e) { throw new Error(explainSmtpError(e)); }
 }
@@ -280,10 +312,11 @@ async function sendTestMailInner(t, SMTP, vars, { to, subject, body, document, s
   await t.sendMail({
     from: `"${senderName || SMTP.fromName}" <${SMTP.from}>`,
     to,
+    replyTo: SMTP.replyTo || undefined,
     subject: '[테스트] ' + applyTemplate(subject, vars),
     html: bodyToHtml(body, vars),
     attachments: document ? [{ filename: document.filename, path: path.join(UPLOAD_DIR, document.stored) }] : [],
   });
 }
 
-module.exports = { smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig, explainSmtpError };
+module.exports = { smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig, explainSmtpError, mailProvider, applyTemplate, mailVars };

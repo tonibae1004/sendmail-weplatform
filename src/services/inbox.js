@@ -27,12 +27,16 @@ const FIRST_RUN_KEEP = 100;   // 최초 연결 시 최근 N통만 읽고 그 이
 const MAX_PER_RUN = 200;
 
 function receiveConfig() {
-  const user = getConfig('POP3_USER') || getConfig('SMTP_USER');
-  const pass = getConfig('POP3_PASS') || getConfig('SMTP_PASS');
+  // 활성 계정이 Gmail이면 Gmail 받은편지함(IMAP, imap.gmail.com:993), 하이웍스면 기존 POP3 설정을 사용
+  const smtp = require('./mailer').smtpConfig();
+  const gmail = smtp.provider === 'gmail';
+  const user = gmail ? smtp.user : (getConfig('POP3_USER') || getConfig('SMTP_USER'));
+  const pass = gmail ? smtp.pass : (getConfig('POP3_PASS') || getConfig('SMTP_PASS'));
   const poll = getConfig('POP3_POLL_MINUTES');
   return {
-    host: getConfig('POP3_HOST') || 'pop3s.hiworks.com',
-    port: Number(getConfig('POP3_PORT') || 995),
+    provider: smtp.provider,
+    host: gmail ? 'imap.gmail.com' : (getConfig('POP3_HOST') || 'pop3s.hiworks.com'),
+    port: gmail ? 993 : Number(getConfig('POP3_PORT') || 995),
     user, pass,
     pollMinutes: poll === '' ? 5 : Number(poll),
     configured: !!(user && pass),
@@ -53,6 +57,12 @@ function explainPop3Error(e) {
   if (e && e.relay === 'secret') return '중계 서버 인증 실패: 사이트의 중계 비밀키(MAIL_RELAY_SECRET)가 Cloudflare Worker의 RELAY_SECRET과 다릅니다.';
   if (e && e.relay === 'connect') return '중계 서버가 하이웍스 수신 서버에 연결하지 못했습니다: ' + msg.slice(0, 160);
   if (e && e.relay === 'request') return '수신 요청 오류: ' + msg.slice(0, 200) + ' (중계 Worker가 최신 버전으로 배포되었는지 확인해 주세요)';
+  if (/not enabled for POP|POP access|SYS\/PERM/i.test(msg)) {
+    return '수신 실패: 이 Gmail 계정은 POP 사용이 꺼져 있습니다. Gmail 설정 > 전달 및 POP/IMAP > "POP 다운로드"에서 "모든 메일에 POP 사용"을 켜고 저장해 주세요. (서버 응답: ' + msg.slice(0, 140) + ')';
+  }
+  if (/Username and password not accepted|Application-specific password|BadCredentials/i.test(msg)) {
+    return '수신 인증 실패: Gmail이 계정/비밀번호를 거부했습니다. 16자리 앱 비밀번호와 2단계 인증, 그리고 Gmail 설정의 POP 사용 여부를 확인해 주세요. (서버 응답: ' + msg.slice(0, 140) + ')';
+  }
   if (/AUTH|Access denied|authentication|password|permission/i.test(msg)) {
     return '수신 인증 실패: 하이웍스가 아이디/비밀번호를 거부했습니다. 하이웍스 메일 > 환경설정에서 POP3/SMTP를 "사용"으로 켜고, '
       + 'OTP 로그인을 쓰는 계정은 "메일 전용 비밀번호"를 발급해 입력해 주세요. (서버 응답: ' + msg.slice(0, 140) + ')';
@@ -131,11 +141,114 @@ function processMessage(uidl, parsed, ownAddress, opts = {}) {
   return kind;
 }
 
+// ---------------------------------------------------------------------------
+// Gmail 수신 (IMAP) — Gmail은 IMAP이 기본으로 켜져 있고 해외 서버에서도 직접 접속된다
+// ---------------------------------------------------------------------------
+const GMAIL_FIRST_RUN = 100;      // 최초 연결 시 최근 N통만 확인
+const GMAIL_MAX_PER_RUN = 200;
+
+function explainImapError(e) {
+  const msg = String((e && (e.responseText || e.message)) || e);
+  if ((e && e.authenticationFailed) || /Invalid credentials|AUTHENTICATIONFAILED|Application-specific password/i.test(msg)) {
+    return '수신 인증 실패: Gmail이 계정/비밀번호를 거부했습니다. 16자리 앱 비밀번호와 2단계 인증을 확인해 주세요. (서버 응답: ' + msg.slice(0, 140) + ')';
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|timeout|EAI_AGAIN/i.test(msg)) {
+    return 'Gmail 수신 서버(imap.gmail.com:993) 연결 실패: ' + msg.slice(0, 140);
+  }
+  return 'Gmail 수신 오류: ' + msg.slice(0, 200);
+}
+
+function gmailClient(cfg) {
+  const { ImapFlow } = require('imapflow');
+  const client = new ImapFlow({
+    host: 'imap.gmail.com', port: 993, secure: true,
+    auth: { user: cfg.user, pass: cfg.pass },
+    logger: false, socketTimeout: 60000, greetingTimeout: 20000,
+  });
+  client.on('error', () => { /* 연결 오류는 호출부에서 처리 */ });
+  return client;
+}
+
+async function verifyGmailInbox(cfg) {
+  const client = gmailClient(cfg);
+  try {
+    await client.connect();
+    const st = await client.status('INBOX', { messages: true });
+    await client.logout();
+    return { count: st.messages || 0, size: 0 };
+  } catch (e) {
+    try { client.close(); } catch { /* noop */ }
+    throw new Error(explainImapError(e));
+  }
+}
+
+async function fetchGmailInbox(cfg) {
+  running = true;
+  const result = { total: 0, fetched: 0, replies: 0, bounces: 0, others: 0, ignored: 0, skippedOld: 0 };
+  const client = gmailClient(cfg);
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const mb = client.mailbox;
+      result.total = mb.exists || 0;
+      const validity = String(mb.uidValidity || '');
+      let state = {};
+      try { state = JSON.parse(getSetting('GMAIL_IMAP_STATE', '{}')) || {}; } catch { state = {}; }
+      const known = state.user === cfg.user && state.uidValidity === validity && Number(state.lastUid) > 0;
+      const own = normalizeEmail(cfg.user);
+      const publicAddr = normalizeEmail(getConfig('MAIL_FROM') || cfg.user);
+      const opts = publicAddr && publicAddr !== own ? { alsoOwn: [publicAddr], onlyAddressedTo: publicAddr } : {};
+      let lastUid = known ? Number(state.lastUid) : 0;
+
+      if (result.total > 0) {
+        // 최초 연결은 최근 N통(순번 기준), 이후에는 마지막으로 본 UID 다음부터
+        const range = known ? `${lastUid + 1}:*` : `${Math.max(1, result.total - GMAIL_FIRST_RUN + 1)}:*`;
+        if (!known) result.skippedOld = Math.max(0, result.total - GMAIL_FIRST_RUN);
+        const batch = [];
+        for await (const msg of client.fetch(range, { uid: true, source: { start: 0, maxLength: 32768 } }, { uid: known })) {
+          if (known && msg.uid <= lastUid) continue;       // "N:*"는 새 메일이 없어도 마지막 1통을 돌려준다
+          batch.push({ uid: msg.uid, source: msg.source });
+          if (batch.length >= GMAIL_MAX_PER_RUN) break;
+        }
+        for (const m of batch) {
+          try {
+            const parsed = await simpleParser(m.source, { skipImageLinks: true, skipTextLinks: true });
+            const kind = processMessage(`gmail:${validity}:${m.uid}`, parsed, own, opts);
+            result.fetched++;
+            if (kind === 'reply') result.replies++; else if (kind === 'bounce') result.bounces++;
+            else if (kind === 'ignored') result.ignored++; else result.others++;
+          } catch (e) {
+            console.error('[inbox] Gmail 메일 처리 실패', m.uid, e.message);
+          }
+          if (m.uid > lastUid) lastUid = m.uid;
+        }
+      }
+      setSetting('GMAIL_IMAP_STATE', JSON.stringify({ user: cfg.user, uidValidity: validity, lastUid }));
+    } finally {
+      lock.release();
+    }
+    await client.logout();
+    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
+    setSetting('INBOX_LAST_RESULT', `정상 · Gmail 받은편지함 ${result.total}통 중 새 메일 ${result.fetched}통 (회신 ${result.replies}, 반송 ${result.bounces})`);
+    return result;
+  } catch (e) {
+    try { client.close(); } catch { /* noop */ }
+    const msg = explainImapError(e);
+    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
+    setSetting('INBOX_LAST_RESULT', '실패 · ' + msg);
+    throw new Error(msg);
+  } finally {
+    running = false;
+  }
+}
+
 let running = false;
 async function fetchInbox() {
   if (running) return { skipped: true, message: '이미 수신 확인이 진행 중입니다.' };
   const cfg = receiveConfig();
   if (!cfg.configured) throw new Error('수신 계정이 설정되지 않았습니다. 관리 > API 관리에서 계정/비밀번호를 등록해 주세요.');
+  if (cfg.provider === 'gmail') return fetchGmailInbox(cfg);
   running = true;
   const client = makeClient(cfg);
   const result = { total: 0, fetched: 0, replies: 0, bounces: 0, others: 0, ignored: 0, skippedOld: 0 };
@@ -199,6 +312,7 @@ async function fetchInbox() {
 async function verifyPop3() {
   const cfg = receiveConfig();
   if (!cfg.configured) throw new Error('수신 계정이 설정되지 않았습니다.');
+  if (cfg.provider === 'gmail') return verifyGmailInbox(cfg);
   const client = makeClient(cfg, 15000);
   try {
     await client.connect();
@@ -215,8 +329,9 @@ async function verifyPop3() {
 function inboxStatus() {
   const cfg = receiveConfig();
   return {
+    provider: cfg.provider,
     host: cfg.host, port: cfg.port, user: cfg.user, configured: cfg.configured, pollMinutes: cfg.pollMinutes,
-    mode: cfg.relayUrl && cfg.relaySecret ? 'relay' : 'direct',
+    mode: cfg.provider === 'gmail' ? 'direct' : (cfg.relayUrl && cfg.relaySecret ? 'relay' : 'direct'),
     lastCheck: getSetting('INBOX_LAST_CHECK', ''), lastResult: getSetting('INBOX_LAST_RESULT', ''),
   };
 }
