@@ -40,7 +40,8 @@ app.get('/healthz', (req, res) => {
   let mail = null;
   try {
     const m = require('./src/services/mailer').smtpConfig();
-    mail = { mode: m.relayUrl ? 'relay' : 'direct', account: !!(m.user && m.pass), relaySecret: !!m.relaySecret };
+    mail = { provider: m.provider, mode: m.relayUrl ? 'relay' : 'direct', account: !!(m.user && m.pass), relaySecret: !!m.relaySecret };
+    mail.naver = !!(require('./src/db').getConfig('NAVER_CLIENT_ID') && require('./src/db').getConfig('NAVER_CLIENT_SECRET'));
   } catch { /* noop */ }
   res.json({ ok: true, mail });
 });
