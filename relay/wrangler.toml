@@ -6,13 +6,8 @@ compatibility_date = "2025-06-01"
 workers_dev = true
 
 [vars]
-# 이 Worker가 접속을 대신해 주는 메일 서버 (그 외 호스트는 거부)
-# smtp.gmail.com: 현재 사용 중인 Gmail 발송 / hiworks: 보류 중인 기존 계정
-ALLOWED_HOSTS = "smtp.gmail.com,smtps.hiworks.com,smtp.hiworks.com,pop3s.hiworks.com"
-
-# 하이웍스 메일 서버는 해외 IP의 접속을 받지 않으므로 Worker를 서울 리전 근처에서 실행
-[placement]
-region = "aws:ap-northeast-2"
+# 이 Worker가 접속을 대신해 주는 발송 서버 (그 외 호스트는 거부)
+ALLOWED_HOSTS = "smtp.gmail.com"
 
 [observability]
 enabled = true

@@ -1,33 +1,27 @@
-// hiworks SMTP 발송 (nodemailer)
+// Gmail 발송 (nodemailer) — 발신·수신 모두 Gmail 계정 하나만 사용한다
 const nodemailer = require('nodemailer');
 const path = require('path');
 const { db, UPLOAD_DIR, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
 
-// 사용할 메일 계정: gmail | hiworks  (MAIL_PROVIDER가 없으면 Gmail 계정이 등록돼 있을 때 gmail)
-function mailProvider() {
-  const p = String(getConfig('MAIL_PROVIDER') || '').trim().toLowerCase();
-  if (p === 'gmail' || p === 'hiworks') return p;
-  return getConfig('GMAIL_USER') ? 'gmail' : 'hiworks';
-}
+function mailProvider() { return 'gmail'; }
 
-// SMTP 설정: 관리 > API 관리(DB) 우선, 없으면 환경변수
+// 메일 설정: 관리 > API 관리(DB) 우선, 없으면 환경변수
 function smtpConfig() {
-  const provider = mailProvider();
-  const gmail = provider === 'gmail';
-  const user = gmail ? getConfig('GMAIL_USER') : getConfig('SMTP_USER');
+  const user = getConfig('GMAIL_USER');
+  // 보낸 사람 주소: 지정하지 않으면 Gmail 계정 주소. (Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보낸다)
   const from = getConfig('MAIL_FROM') || user;
   return {
-    provider,
-    host: gmail ? 'smtp.gmail.com' : (getConfig('SMTP_HOST') || 'smtps.hiworks.com'),
-    port: gmail ? 465 : Number(getConfig('SMTP_PORT') || 465),
-    secure: gmail ? true : String(getConfig('SMTP_SECURE') || 'true') === 'true',
+    provider: 'gmail',
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
     user,
     // Gmail 앱 비밀번호는 "abcd efgh ijkl mnop"처럼 띄어 써도 되도록 공백 제거
-    pass: gmail ? getConfig('GMAIL_APP_PASSWORD').replace(/\s+/g, '') : getConfig('SMTP_PASS'),
+    pass: getConfig('GMAIL_APP_PASSWORD').replace(/\s+/g, ''),
     fromName: getConfig('MAIL_FROM_NAME') || '위플랫폼',
     from,
-    // 회신 받을 주소: 지정값 우선. Gmail로 보내면서 발송 주소가 다르면 회신이 Gmail 받은편지함으로 오게 한다
-    replyTo: getConfig('MAIL_REPLY_TO') || (gmail && user && normalizeEmail(from) !== normalizeEmail(user) ? user : ''),
+    // 회신 받을 주소: 지정값 우선. 보낸 사람 주소가 Gmail 계정과 다르면 회신이 Gmail 받은편지함으로 오게 한다
+    replyTo: getConfig('MAIL_REPLY_TO') || (user && normalizeEmail(from) !== normalizeEmail(user) ? user : ''),
     interval: Number(getConfig('MAIL_SEND_INTERVAL_MS') || 1500),
     // 중계 서버(Cloudflare Worker) — 설정되어 있으면 SMTP에 직접 접속하지 않고 HTTPS로 넘긴다
     relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
@@ -101,7 +95,7 @@ let transporter = null;
 let transporterKey = '';
 function getTransporter() {
   const SMTP = smtpConfig();
-  if (!SMTP.user || !SMTP.pass) throw new Error('SMTP 계정이 설정되지 않았습니다. 관리 > API 관리에서 SMTP 계정/비밀번호를 등록해 주세요.');
+  if (!SMTP.user || !SMTP.pass) throw new Error('Gmail 계정이 설정되지 않았습니다. 관리 > API 관리에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.');
   if (SMTP.relayUrl) {
     if (!SMTP.relaySecret) throw new Error('중계 서버 주소는 있지만 중계 비밀키(MAIL_RELAY_SECRET)가 없습니다. 관리 > API 관리에서 등록해 주세요.');
     return relaySender(SMTP);
@@ -141,31 +135,23 @@ function explainSmtpError(e) {
   if (e && e.relay === 'secret') {
     return '중계 서버 인증 실패: 사이트의 중계 비밀키(MAIL_RELAY_SECRET)가 Cloudflare Worker에 등록한 RELAY_SECRET과 다릅니다.';
   }
-  if (mailProvider() === 'gmail' && /534|535|Username and Password not accepted|BadCredentials|Invalid login|Application-specific password/i.test(msg)) {
+  if (/534|535|Username and Password not accepted|BadCredentials|Invalid login|authentication failed|Application-specific password/i.test(msg)) {
     return '인증 실패(535): Gmail이 계정/비밀번호를 거부했습니다. ① Gmail 계정 주소가 정확한지 ② 비밀번호 칸에 일반 비밀번호가 아니라 16자리 "앱 비밀번호"를 넣었는지 '
       + '③ 그 Google 계정의 2단계 인증이 켜져 있는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
-  if (/535|authentication failed|Access denied|Invalid login/i.test(msg)) {
-    return '인증 실패(535): 서버 연결은 정상이지만 hiworks가 아이디/비밀번호를 거부했습니다. '
-      + '① 하이웍스 메일 > 환경설정 > 기본 설정 > POP3/SMTP 설정이 "사용"인지 '
-      + (viaRelay ? '② 허용 국가 설정이 있다면 대한민국이 포함되는지 (중계 서버는 서울 리전에서 접속합니다) '
-        : '② 허용 국가 설정에 싱가포르(Render 서버 위치)가 포함되는지 ')
-      + '③ 메일 전용 비밀번호를 만든 계정이면 로그인 비밀번호 대신 전용 비밀번호를 입력했는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
-  }
   if (e && e.relay === 'connect') {
-    return '중계 서버가 하이웍스에 연결하지 못했습니다: ' + msg.slice(0, 160)
-      + ' — 하이웍스는 해외 IP 접속을 받지 않습니다. relay/wrangler.toml의 서울 리전 실행 설정([placement])이 배포되어 있는지 확인해 주세요.';
+    return '중계 서버가 Gmail 발송 서버(smtp.gmail.com:465)에 연결하지 못했습니다: ' + msg.slice(0, 160);
+  }
+  if (e && e.relay === 'request') {
+    return '중계 서버가 요청을 거부했습니다: ' + msg.slice(0, 200) + ' (relay 폴더의 Worker가 최신 버전으로 배포되어 있는지 확인해 주세요)';
   }
   if (viaRelay) return '발송 실패 (' + e.relay + (code ? ' ' + code : '') + '): ' + msg.slice(0, 300);
   if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || /timed? ?out|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg)) {
     if (process.env.RENDER) {
-      return '서버 연결 실패(시간 초과): Render 무료 플랜은 외부 메일 발송 포트(25·465·587)를 차단합니다. 하이웍스는 이 세 포트로만 메일을 받으므로 '
-        + '직접 접속으로는 발송할 수 없습니다. 관리 > API 관리에 중계 서버(Cloudflare Worker) 주소와 비밀키를 등록하거나, Render를 유료(Starter)로 올려 주세요. 계정·비밀번호 문제가 아닙니다. (' + msg.slice(0, 80) + ')';
+      return '서버 연결 실패(시간 초과): Render 무료 플랜은 외부 메일 발송 포트(25·465·587)를 차단해 Gmail 발송 서버에 직접 접속할 수 없습니다. '
+        + '관리 > API 관리에 중계 서버(Cloudflare Worker) 주소와 비밀키를 등록해 주세요. 계정·비밀번호 문제가 아닙니다. (' + msg.slice(0, 80) + ')';
     }
-    return '서버 연결 실패: 호스트/포트(smtps.hiworks.com, 465, SSL 사용)를 확인해 주세요. (' + msg.slice(0, 120) + ')';
-  }
-  if (/wrong version number|SSL|TLS/i.test(msg)) {
-    return 'SSL/TLS 설정 불일치: 465 포트는 SSL/TLS 사용을 true, 587 포트는 false로 맞춰 주세요. (' + msg.slice(0, 120) + ')';
+    return 'Gmail 발송 서버(smtp.gmail.com:465) 연결 실패: ' + msg.slice(0, 120);
   }
   return msg;
 }

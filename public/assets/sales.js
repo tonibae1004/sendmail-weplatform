@@ -239,54 +239,40 @@ window.WP_EXT = function (WP) {
   };
 
   // =====================================================================
-  // 관리 › API 관리  (Gmail 사용 · 하이웍스 보류)
+  // 관리 › API 관리  (발신 · 수신: Gmail 계정 하나)
   // =====================================================================
   ext.renderApiSettings = async (container) => {
     const draw = async () => {
       const d = await api('/settings');
       const by = (g) => d.fields.filter(f => f.group === g);
-      const active = d.smtp.provider;
-      const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', 'bad');
-      const input = (f) => {
-        if (f.key === 'MAIL_PROVIDER') {
-          return `<label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><select name="${f.key}">${opt('gmail', 'Gmail (사용)', active)}${opt('hiworks', '하이웍스', active)}</select><span class="help mono">${f.key}</span></label>`;
-        }
-        return `<label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><input name="${f.key}" value="${esc(f.value)}" placeholder="${esc(f.def || '')}" ${f.secret ? 'autocomplete="new-password"' : ''}><span class="help mono">${f.key}</span></label>`;
-      };
+      const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', f.def || /REPLY_TO|MAIL_FROM$/.test(f.key) ? '' : 'bad');
+      const input = (f) => `<label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><input name="${f.key}" value="${esc(f.value)}" placeholder="${esc(f.def || '')}" ${f.secret ? 'autocomplete="new-password"' : ''}><span class="help mono">${f.key}</span></label>`;
       const testBtn = (id, label) => `<button type="button" class="btn btn-sm" id="${id}">${label}</button><span class="small" id="${id}Msg"></span>`;
       const card = (title, sub, fields, tests = '', help = '') => `
         <div class="card"><div class="card-head"><div><h2>${title}</h2><div class="sub">${sub}</div></div><div class="inline">${tests}</div></div>${help}<div class="form-row">${fields.map(input).join('')}</div></div>`;
+      const rewritten = d.smtp.user && d.smtp.from && d.smtp.from.toLowerCase() !== d.smtp.user.toLowerCase();
 
       container.innerHTML = `
         <div class="note">여기서 저장한 값은 환경변수보다 <b>우선</b> 적용되며 바로 반영됩니다. 비워 두면 Render 환경변수 값으로 돌아갑니다. 비밀 값은 가려서 표시되며, 바꾸려면 새 값을 입력하세요.<br>
         <span class="small muted">Render free 플랜은 재배포 시 화면에서 저장한 값이 사라집니다. 오래 쓸 값은 Render 대시보드의 Environment에도 넣어 두세요.</span></div>
         <form id="setForm">
-          ${card('발신 · 수신 계정', `현재 사용 중: <b>${active === 'gmail' ? 'Gmail' : '하이웍스'}</b> (${esc(d.smtp.user || '계정 미설정')}) · 발송 주소 ${esc(d.smtp.from || '-')}${d.smtp.replyTo ? ` · 회신 수신 ${esc(d.smtp.replyTo)}` : ''}`, by('mail'))}
-
-          ${card('Gmail SMTP (발신 · 수신)', '보내는 서버 smtp.gmail.com : 465 (SSL) · 받는 서버 imap.gmail.com : 993 (SSL)', by('gmail'),
-            testBtn('testGmailSend', 'Gmail 발송 연결 테스트') + testBtn('testGmailRecv', 'Gmail 수신 연결 테스트'), `
+          ${card('Gmail 계정 (발신 · 수신)', `보내는 서버 smtp.gmail.com : 465 (SSL) · 받는 서버 imap.gmail.com : 993 (SSL) · 현재 계정 <b>${esc(d.smtp.user || '미설정')}</b>`, by('gmail'),
+            testBtn('testGmailSend', '발송 연결 테스트') + testBtn('testGmailRecv', '수신 연결 테스트'), `
             <div class="note" style="margin-top:12px">
               <ul style="margin:0 0 0 18px;padding:0;line-height:1.8">
+                <li>메일 발송과 수신 모두 이 Gmail 계정 하나로 처리합니다.</li>
                 <li>비밀번호 칸에는 Google 계정 비밀번호가 아니라 <b>16자리 앱 비밀번호</b>를 넣습니다 (2단계 인증이 켜진 계정에서 발급).</li>
-                <li>공식 발송 주소(contact@weplatform.kr)가 이 Gmail 계정의 <b>"다른 주소에서 메일 보내기"</b>에 등록돼 있지 않으면, Gmail이 보낸 사람 주소를 Gmail 주소로 바꿔 보냅니다.</li>
-                <li>회신은 기본적으로 이 Gmail 받은편지함으로 오도록 설정됩니다. 개인 메일함이므로 발송한 업체의 회신·반송과 공식 주소로 온 메일만 수신함에 기록합니다.</li>
                 <li>일반 Gmail 계정은 하루 약 500통까지 발송할 수 있습니다.</li>
               </ul>
             </div>`)}
 
-          ${card('발송 중계 서버 (Cloudflare Worker)', '해외 서버(Render)에서는 메일 발송 포트가 막혀 있어, 이 중계 서버를 거쳐 발송합니다', by('relay'), testBtn('testRelay', '중계 경유 발송 테스트'))}
+          ${card('발송 정보', `수신자에게 보이는 보낸 사람: <b>${esc(d.smtp.fromName || '위플랫폼')} &lt;${esc(rewritten ? d.smtp.user : (d.smtp.from || d.smtp.user || '-'))}&gt;</b>${d.smtp.replyTo ? ` · 회신 수신 ${esc(d.smtp.replyTo)}` : ''}`, by('mail'), '',
+            rewritten ? `<div class="note warn" style="margin-top:12px">보낸 사람 주소가 Gmail 계정(${esc(d.smtp.user)})과 다릅니다. Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보내므로, 수신자에게는 Gmail 주소가 표시됩니다. 이 칸을 비우면 Gmail 주소로 그대로 발송합니다.</div>` : '')}
+
+          ${card('수신함', '받은편지함을 자동으로 확인해 발송한 업체의 회신·반송을 발송내역에 반영합니다', by('inbox'))}
+          ${card('발송 중계 서버 (Cloudflare Worker)', '해외 서버(Render)에서는 메일 발송 포트가 막혀 있어, 이 중계 서버를 거쳐 Gmail로 발송합니다 (수신은 직접 접속)', by('relay'), testBtn('testRelay', '중계 경유 발송 테스트'))}
           ${card('네이버 검색 API', 'DB수집 › 네이버 플랫폼 수집에 사용 (네이버 개발자센터 › 애플리케이션 › 검색 API)', by('naver'), testBtn('testNaver', '네이버 API 테스트'))}
           ${card('구글 시트 연동', '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', by('sheets'), testBtn('testSheet', '시트 연결 테스트'))}
-
-          <details class="card shold" ${active === 'hiworks' ? 'open' : ''}>
-            <summary><b>하이웍스 SMTP · POP3</b> <span class="tag ${active === 'hiworks' ? 'ok' : 'warn'}">${active === 'hiworks' ? '사용 중' : '보류'}</span> <span class="small muted">기존 계정 정보는 그대로 보관합니다. 위의 "사용할 발신·수신 계정"을 하이웍스로 바꾸면 다시 사용됩니다.</span></summary>
-            <div class="small muted" style="margin:10px 0 4px">보내는 메일 (smtps.hiworks.com : 465)</div>
-            <div class="form-row">${by('smtp').map(input).join('')}</div>
-            <div class="small muted" style="margin:10px 0 4px">받는 메일 (pop3s.hiworks.com : 995) — 아이디/비밀번호를 비우면 SMTP 계정 사용</div>
-            <div class="form-row">${by('pop3').filter(f => f.key !== 'POP3_POLL_MINUTES').map(input).join('')}</div>
-          </details>
-
-          <div class="card"><div class="card-head"><div><h2>수신 확인 주기</h2><div class="sub">받은편지함을 자동으로 확인하는 간격 (Gmail · 하이웍스 공통)</div></div></div><div class="form-row">${by('pop3').filter(f => f.key === 'POP3_POLL_MINUTES').map(input).join('')}</div></div>
 
           <div class="inline"><button class="btn btn-primary" type="submit">설정 저장</button><span class="small muted" id="setMsg"></span></div>
         </form>`;
@@ -302,11 +288,10 @@ window.WP_EXT = function (WP) {
         try { msg.textContent = await fn(); msg.style.color = 'var(--ok)'; } catch (err) { msg.textContent = '실패: ' + err.message; msg.style.color = 'var(--bad)'; }
         btn.disabled = false;
       }; };
-      const needGmail = () => { if (active !== 'gmail') throw new Error('"사용할 발신·수신 계정"을 Gmail로 저장한 뒤 다시 눌러 주세요.'); };
-      runTest('testGmailSend', async () => { needGmail(); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `Gmail 로그인 성공${d.smtp.mode === 'relay' ? ' (중계 서버 경유)' : ''}`; });
-      runTest('testGmailRecv', async () => { needGmail(); const r = await api('/settings/test-pop3', { method: 'POST', body: {} }); return `수신 로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
-      runTest('testRelay', async () => { if (d.smtp.mode !== 'relay') throw new Error('중계 서버 주소를 저장한 뒤 다시 눌러 주세요.'); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `중계 서버 → ${active === 'gmail' ? 'Gmail' : '하이웍스'} 로그인 성공`; });
-      runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(s => s.name).join(', ')})`; });
+      runTest('testGmailSend', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `Gmail 발송 로그인 성공${d.smtp.mode === 'relay' ? ' (중계 서버 경유)' : ''}`; });
+      runTest('testGmailRecv', async () => { const r = await api('/settings/test-inbox', { method: 'POST', body: {} }); return `Gmail 수신 로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
+      runTest('testRelay', async () => { if (d.smtp.mode !== 'relay') throw new Error('중계 서버 주소를 저장한 뒤 다시 눌러 주세요.'); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return '중계 서버 → Gmail 로그인 성공'; });
+      runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(x => x.name).join(', ')})`; });
       runTest('testSheet', async () => { const a = await api('/settings/test-sheet', { method: 'POST', body: { which: 'blocked' } }); const b = await api('/settings/test-sheet', { method: 'POST', body: { which: 'advertisers' } }); return `영업정지 시트 ${fmt(a.rows)}행 · 기광고주 시트 ${fmt(b.rows)}행 읽기 성공`; });
     };
     await draw();

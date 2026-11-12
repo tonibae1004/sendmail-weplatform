@@ -401,7 +401,7 @@
     const docs = await api(`/documents?kind=${kind}`);
     const isNews = kind === 'newsletter';
     container.innerHTML = `
-      ${!META.smtp.configured ? '<div class="note warn">SMTP 계정이 설정되지 않았습니다. <a href="#/manage/api">관리 › API 관리</a>에서 SMTP 계정을 등록해 주세요.</div>' : ''}
+      ${!META.smtp.configured ? '<div class="note warn">Gmail 계정이 설정되지 않았습니다. <a href="#/manage/api">관리 › API 관리</a>에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.</div>' : ''}
       <div class="grid grid-2">
         <div>
           <div class="card">
@@ -442,7 +442,7 @@
               <span style="flex:1"></span>
               <button class="btn btn-accent" id="mSend">대량 발송 시작</button>
             </div>
-            <div class="small muted mt inline">발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''}) · 메일 간 1.5초 간격으로 순차 발송 <button class="btn btn-xs" id="mVerify">SMTP 연결 테스트</button><span id="mVerifyMsg"></span></div>
+            <div class="small muted mt inline">발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''}) · 메일 간 1.5초 간격으로 순차 발송 <button class="btn btn-xs" id="mVerify">발송 연결 테스트</button><span id="mVerifyMsg"></span></div>
           </div>
         </div>
       </div>`;
@@ -495,7 +495,7 @@
     };
   }
 
-  // 수신함: hiworks POP3로 받은 메일 (회신 · 반송 자동 반영)
+  // 수신함: Gmail 받은편지함에서 읽은 메일 (회신 · 반송 자동 반영)
   async function renderInbox(container) {
     const state = { kind: '', q: '', page: 1, size: 50 };
     const kindTag = (k) => ({ reply: tag('회신', 'ok'), bounce: tag('반송', 'bad'), other: tag('기타') }[k] || tag(k));
@@ -505,7 +505,7 @@
       const failed = /^실패/.test(st.lastResult || '');
       container.innerHTML = `
         <div class="note ${failed ? 'warn' : ''}"><b>${esc(st.user || '수신 계정 미설정')}</b> 받은편지함을 ${st.pollMinutes > 0 ? `${st.pollMinutes}분마다 자동으로` : '수동으로만'} 확인합니다 (${esc(st.host)}:${st.port}).
-          개인 메일함을 읽는 경우 사적인 메일은 저장하지 않고, 발송한 업체의 회신·반송과 공식 발송 주소로 온 메일만 기록합니다. 발송한 업체가 회신하면 발송내역의 회신 상태가 <b>회신</b>으로 바뀌고 <a href="#/manage/inquiries">고객 관리</a>에 신규 건으로 등록됩니다. 반송 메일은 해당 발송 건을 실패로 표시합니다.<br>
+          ${st.storeAll ? '받은 메일을 모두 기록합니다. ' : '발송한 업체의 회신·반송만 기록하고, 받은편지함의 다른 메일은 저장하지 않습니다. '}발송한 업체가 회신하면 발송내역의 회신 상태가 <b>회신</b>으로 바뀌고 <a href="#/manage/inquiries">고객 관리</a>에 신규 건으로 등록됩니다. 반송 메일은 해당 발송 건을 실패로 표시합니다.<br>
           <span class="small">마지막 확인: ${esc(st.lastCheck || '없음')} · ${esc(st.lastResult || '아직 확인하지 않았습니다.')}</span>
           ${failed ? '<div class="small" style="margin-top:4px">계정/비밀번호는 <a href="#/manage/api">관리 › API 관리</a>에서 수정할 수 있습니다.</div>' : ''}</div>
         <div class="grid grid-4 mb">
@@ -591,58 +591,9 @@
     return renderBlocked(c);
   };
 
-  // API / 연동 설정
+  // API / 연동 설정 화면은 sales.js(EXT.renderApiSettings)에 있다
   async function renderApiSettings(container) {
-    const draw = async () => {
-      const d = await api('/settings');
-      const groups = [
-        { id: 'naver', title: '네이버 검색 API', sub: 'DB수집 > 네이버 플랫폼 수집에 사용 (네이버 개발자센터 > 애플리케이션 > 검색 API)', test: { id: 'testNaver', label: '네이버 API 테스트' } },
-        { id: 'smtp', title: 'hiworks SMTP (메일 발송)', sub: '레퍼런스 · 뉴스레터 발송 계정', test: { id: 'testSmtp', label: 'SMTP 연결 테스트' }, help: `
-          <div class="note warn" style="margin-top:12px">
-            <b>hiworks 연결이 "인증 실패(535)"로 실패할 때 확인 순서</b> (서버 주소·포트는 정상이고 하이웍스가 계정을 거부하는 상태)
-            <ol style="margin:6px 0 0 18px;padding:0;line-height:1.8">
-              <li><b>하이웍스 로그인 계정</b> 칸에는 실제 로그인하는 본인 계정(예: hun1878@weplatform.kr)을, <b>공식 발송 메일 주소</b> 칸에는 수신자에게 보일 주소(contact@weplatform.kr)를 넣습니다. contact@는 로그인 계정이 아닙니다.</li>
-              <li>비밀번호는 하이웍스 메일 › 환경설정 › <b>메일 프로그램 환경 설정 안내</b>의 <b>메일 전용 비밀번호</b>입니다. OTP 로그인을 쓰는 계정은 하이웍스 비밀번호로는 통과되지 않습니다. 같은 메뉴의 <b>POP3/SMTP 설정</b>이 <b>사용</b>이어야 합니다.</li>
-              <li>서버: 보내는 메일 smtps.hiworks.com : 465 (SSL), 받는 메일 pop3s.hiworks.com : 995 (SSL).</li>
-              <li>테스트 결과가 <b>"연결 실패(시간 초과)"</b>이면 비밀번호 문제가 아닙니다. Render <b>무료 플랜은 메일 발송 포트(25·465·587)를 차단</b>하므로, 아래 <b>발송 중계 서버</b> 항목에 Cloudflare Worker 주소와 비밀키를 등록하면 무료 플랜에서도 발송됩니다.</li>
-            </ol>
-          </div>` },
-        { id: 'relay', title: '발송 중계 서버 (Cloudflare Worker)', sub: '해외 서버(Render)에서는 하이웍스에 직접 접속할 수 없어, 이 중계 서버를 거쳐 발송·수신합니다', test: { id: 'testRelay', label: '중계 경유 발송 테스트' }, help: `
-          <div class="note" style="margin-top:12px">주소와 비밀키를 모두 입력하면 모든 메일이 <b>사이트 → 중계 서버(HTTPS) → smtps.hiworks.com:465</b> 경로로 나갑니다. 받은편지함 확인(POP3)도 같은 중계 서버를 거칩니다. 하이웍스는 해외 IP 접속을 받지 않아 중계 서버는 서울 리전에서 실행됩니다. 발송 계정과 비밀번호는 위 SMTP 항목 값을 그대로 씁니다. 주소를 비우면 메일 서버에 직접 접속합니다(국내 서버용).</div>` },
-        { id: 'pop3', title: 'hiworks POP3 (메일 수신)', sub: '받은편지함을 읽어 회신·반송을 자동 반영 — 아이디/비밀번호를 비우면 SMTP 계정을 그대로 사용', test: { id: 'testPop3', label: 'POP3 연결 테스트' } },
-        { id: 'sheets', title: '구글 시트 연동', sub: '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', test: { id: 'testSheet', label: '시트 연결 테스트' } },
-      ];
-      const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', 'bad');
-      container.innerHTML = `
-        <div class="note">여기서 저장한 값은 환경변수보다 <b>우선</b> 적용되며 서버 재시작 없이 바로 반영됩니다. 비워 두면 Render 환경변수 값으로 돌아갑니다. 비밀 값은 마스킹되어 표시되며, 바꾸려면 새 값을 입력하세요.<br>
-        <span class="small muted">Render free 플랜은 재배포 시 DB가 초기화되어 화면 설정도 사라집니다. 장기 보관이 필요한 값은 Render 대시보드의 Environment에도 함께 등록해 두세요.</span></div>
-        <form id="setForm">${groups.map(g => `
-          <div class="card">
-            <div class="card-head"><div><h2>${g.title}</h2><div class="sub">${g.sub}</div></div><div class="inline"><button type="button" class="btn btn-sm" id="${g.test.id}">${g.test.label}</button><span class="small" id="${g.test.id}Msg"></span></div></div>
-            ${g.help || ''}
-            <div class="form-row">${d.fields.filter(f => f.group === g.id).map(f => `
-              <label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><input name="${f.key}" value="${esc(f.value)}" placeholder="${esc(f.def || '')}" ${f.secret ? 'autocomplete="new-password"' : ''}><span class="help mono">${f.key}</span></label>`).join('')}</div>
-          </div>`).join('')}
-          <div class="inline"><button class="btn btn-primary" type="submit">설정 저장</button><span class="small muted" id="setMsg"></span></div>
-        </form>`;
-      $('#setForm', container).onsubmit = async (e) => {
-        e.preventDefault();
-        const body = Object.fromEntries(new FormData(e.target).entries());
-        try { const r = await api('/settings', { method: 'PUT', body }); toast(`저장했습니다 (${r.saved.length}개 항목)`, 'ok'); META = await api('/meta'); draw(); } catch (err) { toast(err.message, 'bad'); }
-      };
-      const runTest = async (btnId, fn) => {
-        const btn = $('#' + btnId, container), msg = $('#' + btnId + 'Msg', container);
-        btn.disabled = true; msg.textContent = '확인 중…'; msg.style.color = '';
-        try { msg.textContent = await fn(); msg.style.color = 'var(--ok)'; } catch (err) { msg.textContent = '실패: ' + err.message; msg.style.color = 'var(--bad)'; }
-        btn.disabled = false;
-      };
-      $('#testNaver', container).onclick = () => runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(s => s.name).join(', ')})`; });
-      $('#testSmtp', container).onclick = () => runTest('testSmtp', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return '연결·인증 성공'; });
-      $('#testRelay', container).onclick = () => runTest('testRelay', async () => { if (META.smtp.mode !== 'relay') throw new Error('중계 서버 주소를 저장한 뒤 다시 눌러 주세요.'); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return '중계 서버 → 하이웍스 로그인 성공'; });
-      $('#testPop3', container).onclick = () => runTest('testPop3', async () => { const r = await api('/settings/test-pop3', { method: 'POST', body: {} }); return `로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
-      $('#testSheet', container).onclick = () => runTest('testSheet', async () => { const a = await api('/settings/test-sheet', { method: 'POST', body: { which: 'blocked' } }); const b = await api('/settings/test-sheet', { method: 'POST', body: { which: 'advertisers' } }); return `영업정지 시트 ${fmt(a.rows)}행 · 기광고주 시트 ${fmt(b.rows)}행 읽기 성공`; });
-    };
-    await draw();
+    container.innerHTML = '<div class="card"><div class="error-text">설정 화면을 불러오지 못했습니다. 페이지를 새로고침해 주세요.</div></div>';
   }
 
   async function renderBlocked(container) {
@@ -801,7 +752,7 @@
   // ---------- 초기화 ----------
   function refreshPill() {
     const pill = $('#smtpPill');
-    const name = META.smtp.provider === 'gmail' ? 'Gmail' : '하이웍스';
+    const name = 'Gmail';
     pill.textContent = META.smtp.configured ? `${name} ${META.smtp.user}${META.smtp.mode === 'relay' ? ' · 중계' : ''}` : '메일 계정 미설정';
     pill.classList.remove('ok', 'bad');
     pill.classList.add(META.smtp.configured ? 'ok' : 'bad');

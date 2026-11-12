@@ -29,26 +29,13 @@ services:
         value: weplatform01
       - key: ADMIN_PASSWORD
         sync: false          # 대시보드에서 직접 입력
-      # ---- 발신·수신 계정: Gmail 사용 (하이웍스 값은 아래에 보관만 하고 보류) ----
-      - key: MAIL_PROVIDER
-        value: gmail             # gmail | hiworks
+      # ---- 발신·수신 계정: Gmail 계정 하나 (smtp.gmail.com 발송, imap.gmail.com 수신) ----
       - key: GMAIL_USER
         value: we.veryjiny@gmail.com
       - key: GMAIL_APP_PASSWORD
         sync: false          # Gmail 16자리 앱 비밀번호 — 대시보드에서 직접 입력
-      # ---- 하이웍스 (보류) ----
-      - key: SMTP_HOST
-        value: smtps.hiworks.com
-      - key: SMTP_PORT
-        value: "465"
-      - key: SMTP_SECURE
-        value: "true"
-      - key: SMTP_USER
-        value: hun1878@weplatform.kr     # 하이웍스 로그인 계정 (contact@는 로그인 계정이 아니라 발송 주소)
-      - key: SMTP_PASS
-        sync: false          # 대시보드에서 직접 입력
       - key: MAIL_FROM
-        value: contact@weplatform.kr
+        value: we.veryjiny@gmail.com     # 보낸 사람 주소 (Gmail 계정 주소)
       - key: MAIL_FROM_NAME
         value: 위플랫폼
       - key: MAIL_SEND_INTERVAL_MS

@@ -539,28 +539,21 @@ router.delete('/inquiries/:id', (req, res) => { db.prepare('DELETE FROM inquirie
 const SETTING_FIELDS = [
   { key: 'NAVER_CLIENT_ID', group: 'naver', label: '네이버 Client ID', secret: false },
   { key: 'NAVER_CLIENT_SECRET', group: 'naver', label: '네이버 Client Secret', secret: true },
-  { key: 'MAIL_PROVIDER', group: 'mail', label: '사용할 발신·수신 계정 (gmail 또는 hiworks)', secret: false, def: 'gmail' },
-  { key: 'GMAIL_USER', group: 'gmail', label: 'Gmail 계정 (SMTP_USER)', secret: false },
-  { key: 'GMAIL_APP_PASSWORD', group: 'gmail', label: 'Gmail 앱 비밀번호 (SMTP_PASS)', secret: true },
-  { key: 'MAIL_REPLY_TO', group: 'mail', label: '회신 받을 주소 (비우면 Gmail 계정으로 회신 수신)', secret: false },
-  { key: 'SMTP_HOST', group: 'smtp', label: 'SMTP 호스트', secret: false, def: 'smtps.hiworks.com' },
-  { key: 'SMTP_PORT', group: 'smtp', label: 'SMTP 포트', secret: false, def: '465' },
-  { key: 'SMTP_SECURE', group: 'smtp', label: 'SSL/TLS 사용 (true/false)', secret: false, def: 'true' },
-  { key: 'SMTP_USER', group: 'smtp', label: '하이웍스 로그인 계정 (메일 주소)', secret: false },
-  { key: 'SMTP_PASS', group: 'smtp', label: '메일 전용 비밀번호', secret: true },
-  { key: 'MAIL_FROM', group: 'mail', label: '공식 발송 메일 주소 (수신자에게 보이는 주소)', secret: false },
+  { key: 'GMAIL_USER', group: 'gmail', label: 'Gmail 계정 (발신 · 수신)', secret: false },
+  { key: 'GMAIL_APP_PASSWORD', group: 'gmail', label: 'Gmail 앱 비밀번호 (16자리)', secret: true },
+  { key: 'MAIL_FROM', group: 'mail', label: '보낸 사람 주소 (비우면 Gmail 계정 주소)', secret: false },
   { key: 'MAIL_FROM_NAME', group: 'mail', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
+  { key: 'MAIL_REPLY_TO', group: 'mail', label: '회신 받을 주소 (비우면 Gmail 계정)', secret: false },
   { key: 'MAIL_SEND_INTERVAL_MS', group: 'mail', label: '메일 간 발송 간격 (ms)', secret: false, def: '1500' },
-  { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (비우면 SMTP 직접 접속)', secret: false, def: 'https://weplatform-mail-relay.<계정>.workers.dev' },
+  { key: 'INBOX_POLL_MINUTES', group: 'inbox', label: '자동 수신 확인 간격 (분, 0이면 끔)', secret: false, def: '5' },
+  { key: 'INBOX_STORE_ALL', group: 'inbox', label: '회신·반송 외의 받은 메일도 수신함에 기록 (true / false)', secret: false, def: 'false' },
+  { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (비우면 Gmail에 직접 접속)', secret: false, def: 'https://weplatform-mail-relay.<계정>.workers.dev' },
   { key: 'MAIL_RELAY_SECRET', group: 'relay', label: '중계 비밀키 (Worker의 RELAY_SECRET과 동일)', secret: true },
-  { key: 'POP3_HOST', group: 'pop3', label: 'POP3 호스트', secret: false, def: 'pop3s.hiworks.com' },
-  { key: 'POP3_PORT', group: 'pop3', label: 'POP3 포트 (SSL)', secret: false, def: '995' },
-  { key: 'POP3_USER', group: 'pop3', label: 'POP3 아이디 (비우면 SMTP 아이디 사용)', secret: false },
-  { key: 'POP3_PASS', group: 'pop3', label: 'POP3 비밀번호 (비우면 SMTP 비밀번호 사용)', secret: true },
-  { key: 'POP3_POLL_MINUTES', group: 'pop3', label: '자동 수신 간격 (분, 0이면 끔)', secret: false, def: '5' },
   { key: 'BLOCKED_SHEET_CSV', group: 'sheets', label: '영업정지 리스트 시트 CSV URL', secret: false },
   { key: 'ADVERTISER_SHEET_CSV', group: 'sheets', label: '기광고주 시트 CSV URL', secret: false },
 ];
+// 하이웍스 연동은 더 이상 쓰지 않는다. 예전에 화면에서 저장한 하이웍스 값이 남아 있으면 지운다.
+db.prepare("DELETE FROM settings WHERE key IN ('MAIL_PROVIDER','SMTP_HOST','SMTP_PORT','SMTP_SECURE','SMTP_USER','SMTP_PASS','POP3_HOST','POP3_PORT','POP3_USER','POP3_PASS')").run();
 const MASK = '********';
 function maskValue(v) { if (!v) return ''; return v.length > 4 ? MASK + v.slice(-4) : MASK; }
 
@@ -593,8 +586,8 @@ router.post('/settings/test-naver', wrap(async (req, res) => {
   res.json({ ok: true, found: items.length, sample: items.slice(0, 5).map(i => ({ name: i.name, website: i.website })) });
 }));
 
-router.post('/settings/test-pop3', wrap(async (req, res) => {
-  const st = await inbox.verifyPop3();
+router.post(['/settings/test-inbox', '/settings/test-pop3'], wrap(async (req, res) => {
+  const st = await inbox.verifyInbox();
   res.json({ ok: true, ...st });
 }));
 

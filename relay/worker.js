@@ -1,6 +1,6 @@
 // 위플랫폼 메일 중계 (Cloudflare Worker)
 // Render 무료 플랜은 외부 SMTP 포트(25·465·587)가 막혀 있어, 사이트가 HTTPS로 이 Worker에 메일을 넘기면
-// Worker가 hiworks SMTP 서버(smtps.hiworks.com:465)에 대신 접속해 전달한다.
+// Worker가 Gmail 발송 서버(smtp.gmail.com:465)에 대신 접속해 전달한다.
 //
 //   POST /verify  : 접속 + 로그인만 확인
 //   POST /send    : 본문(raw MIME, CRLF, dot-stuffing 완료)을 그대로 전달
@@ -12,10 +12,10 @@
 //   X-Mail-From / X-Rcpt-To            : 봉투 발신자 / 수신자(쉼표 구분) — /send 전용
 import { connect } from 'cloudflare:sockets';
 
-const MAX_BYTES = 40 * 1024 * 1024;          // hiworks SIZE 한도(41,943,040)보다 조금 작게
+const MAX_BYTES = 24 * 1024 * 1024;          // Gmail 메시지 한도(25MB)보다 조금 작게
 const MAX_RCPT = 50;
-// 서울 리전에서는 0.1초 안에 연결된다. 다른 지역에서 실행된 요청은 빨리 포기해 사이트가 곧바로 재시도하게 한다.
-const CONNECT_TIMEOUT_MS = 4000;
+// 연결이 안 되는 경우 빨리 포기해 사이트가 곧바로 재시도하게 한다.
+const CONNECT_TIMEOUT_MS = 8000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const ADDR_RE = /^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/;
@@ -127,7 +127,7 @@ function readTarget(request, env, kind = 'smtp') {
   const label = kind.toUpperCase();
   const host = (h.get(`x-${kind}-host`) || '').trim().toLowerCase();
   const port = Number(h.get(`x-${kind}-port`) || (kind === 'pop3' ? 995 : 465));
-  const allowed = String(env.ALLOWED_HOSTS || 'smtps.hiworks.com,pop3s.hiworks.com').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const allowed = String(env.ALLOWED_HOSTS || 'smtp.gmail.com').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   if (!host || !allowed.includes(host)) throw new SmtpError('request', `허용되지 않은 ${label} 호스트입니다: ${host || '(없음)'}`);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new SmtpError('request', '잘못된 포트입니다.');
   let user, pass;
@@ -154,10 +154,10 @@ async function handleSend(request, env) {
   if (!rcpts.length || rcpts.length > MAX_RCPT || !rcpts.every((r) => ADDR_RE.test(r))) throw new SmtpError('request', '수신 주소 형식이 잘못되었습니다.');
 
   const declared = Number(request.headers.get('content-length') || 0);
-  if (declared > MAX_BYTES) throw new SmtpError('request', '메일 크기가 40MB를 넘습니다.');
+  if (declared > MAX_BYTES) throw new SmtpError('request', '메일 크기가 24MB를 넘습니다.');
   const body = new Uint8Array(await request.arrayBuffer());
   if (!body.length) throw new SmtpError('request', '메일 본문이 비어 있습니다.');
-  if (body.length > MAX_BYTES) throw new SmtpError('request', '메일 크기가 40MB를 넘습니다.');
+  if (body.length > MAX_BYTES) throw new SmtpError('request', '메일 크기가 24MB를 넘습니다.');
   const n = body.length;
   const endsWithCrlf = n >= 2 && body[n - 2] === 13 && body[n - 1] === 10;
 
@@ -177,145 +177,9 @@ async function handleSend(request, env) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// POP3 (받은편지함 읽기) — pop3s.hiworks.com:995
-//   POST /pop3/verify : 로그인 + STAT
-//   POST /pop3/uidl   : 메일 고유번호 목록
-//   POST /pop3/top    : JSON {uidls:[...], lines} → 각 메일의 머리글 + 본문 앞부분(base64, dot-stuffing 상태 그대로)
-// ---------------------------------------------------------------------------
-const POP3_MAX_BATCH = 25;
-const POP3_MAX_MSG_BYTES = 1024 * 1024;
-
-function toBase64(bytes) {
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(s);
-}
-
-function indexOfBytes(buf, seq, from) {
-  outer: for (let i = Math.max(0, from); i <= buf.length - seq.length; i++) {
-    for (let j = 0; j < seq.length; j++) if (buf[i + j] !== seq[j]) continue outer;
-    return i;
-  }
-  return -1;
-}
-const CRLF = new Uint8Array([13, 10]);
-const END = new Uint8Array([13, 10, 46, 13, 10]);   // "\r\n.\r\n"
-
-class Pop3 {
-  constructor(socket) {
-    this.socket = socket;
-    this.reader = socket.readable.getReader();
-    this.writer = socket.writable.getWriter();
-    this.buf = new Uint8Array(0);
-  }
-
-  async fill(stage) {
-    const { value, done } = await withTimeout(this.reader.read(), 60000, stage, 'POP3 서버 응답 시간 초과');
-    if (done) throw new SmtpError(stage, 'POP3 서버가 연결을 종료했습니다.');
-    const next = new Uint8Array(this.buf.length + value.length);
-    next.set(this.buf); next.set(value, this.buf.length);
-    this.buf = next;
-  }
-
-  // 응답 한 건을 읽는다. multi=true면 "\r\n.\r\n"까지의 본문(Uint8Array)을 함께 돌려준다.
-  async read(stage, multi) {
-    let lineEnd;
-    while ((lineEnd = indexOfBytes(this.buf, CRLF, 0)) < 0) await this.fill(stage);
-    const status = dec.decode(this.buf.subarray(0, lineEnd));
-    if (!status.startsWith('+OK')) {
-      this.buf = this.buf.slice(lineEnd + 2);
-      throw new SmtpError(stage, status.replace(/^-ERR\s*/, '') || 'POP3 오류');
-    }
-    if (!multi) { this.buf = this.buf.slice(lineEnd + 2); return { status, body: null }; }
-    let end, searchFrom = lineEnd;
-    while ((end = indexOfBytes(this.buf, END, searchFrom)) < 0) {
-      searchFrom = Math.max(lineEnd, this.buf.length - 4);
-      await this.fill(stage);
-    }
-    const body = end === lineEnd ? new Uint8Array(0) : this.buf.slice(lineEnd + 2, end + 2);
-    this.buf = this.buf.slice(end + 5);
-    return { status, body };
-  }
-
-  async cmd(line, stage, multi = false) {
-    await this.writer.write(enc.encode(line + '\r\n'));
-    return this.read(stage, multi);
-  }
-
-  async uidl() {
-    const { body } = await this.cmd('UIDL', 'uidl', true);
-    return dec.decode(body).split('\r\n').filter(Boolean).map((l) => {
-      const [n, id] = l.trim().split(/\s+/);
-      return { n: Number(n), uidl: id };
-    }).filter((x) => x.n && x.uidl);
-  }
-}
-
-async function openPop3({ host, port, user, pass, plaintext }) {
-  let socket;
-  try {
-    socket = connect({ hostname: host, port }, { secureTransport: plaintext ? 'off' : 'on', allowHalfOpen: false });
-    await withTimeout(socket.opened, CONNECT_TIMEOUT_MS, 'connect', `${host}:${port} 연결 시간 초과`);
-  } catch (e) {
-    if (e instanceof SmtpError) throw e;
-    throw new SmtpError('connect', `${host}:${port} 연결 실패: ${e.message}`);
-  }
-  const pop = new Pop3(socket);
-  await pop.read('greeting', false);
-  await pop.cmd(`USER ${user}`, 'auth');
-  await pop.cmd(`PASS ${pass}`, 'auth');
-  return pop;
-}
-
-async function closePop3(pop) {
-  if (!pop) return;
-  try { await withTimeout(pop.cmd('QUIT', 'quit'), 5000, 'quit', 'quit timeout'); } catch { /* noop */ }
-  try { await pop.socket.close(); } catch { /* noop */ }
-}
-
-async function handlePop3(request, env, action) {
-  const target = readTarget(request, env, 'pop3');
-  if (/[\r\n]/.test(target.user) || /[\r\n]/.test(target.pass)) throw new SmtpError('request', 'POP3 계정 형식이 잘못되었습니다.');
-  let wanted = [], lines = 200;
-  if (action === 'top') {
-    let body;
-    try { body = await request.json(); } catch { throw new SmtpError('request', '요청 본문(JSON) 형식이 잘못되었습니다.'); }
-    wanted = Array.isArray(body.uidls) ? body.uidls.map(String).slice(0, POP3_MAX_BATCH) : [];
-    lines = Math.min(1000, Math.max(0, Number(body.lines) || 200));
-    if (!wanted.length) throw new SmtpError('request', '가져올 메일이 지정되지 않았습니다.');
-  }
-  let pop;
-  try {
-    pop = await openPop3(target);
-    if (action === 'verify') {
-      const { status } = await pop.cmd('STAT', 'stat');
-      const m = status.match(/\+OK\s+(\d+)\s+(\d+)/);
-      return json({ ok: true, count: m ? Number(m[1]) : 0, size: m ? Number(m[2]) : 0 });
-    }
-    const list = await pop.uidl();
-    if (action === 'uidl') return json({ ok: true, count: list.length, list });
-    const byId = new Map(list.map((x) => [x.uidl, x.n]));
-    const messages = [], missing = [];
-    for (const id of wanted) {
-      const n = byId.get(id);
-      if (!n) { missing.push(id); continue; }
-      const { body } = await pop.cmd(`TOP ${n} ${lines}`, 'top', true);
-      const truncated = body.length > POP3_MAX_MSG_BYTES;
-      messages.push({ uidl: id, truncated, raw: toBase64(truncated ? body.subarray(0, POP3_MAX_MSG_BYTES) : body) });
-    }
-    return json({ ok: true, messages, missing });
-  } finally {
-    await closePop3(pop);
-  }
-}
-
 const ROUTES = {
   '/verify': (request, env) => handleVerify(request, env),
   '/send': (request, env) => handleSend(request, env),
-  '/pop3/verify': (request, env) => handlePop3(request, env, 'verify'),
-  '/pop3/uidl': (request, env) => handlePop3(request, env, 'uidl'),
-  '/pop3/top': (request, env) => handlePop3(request, env, 'top'),
 };
 
 export default {
