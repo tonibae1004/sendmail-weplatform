@@ -140,6 +140,7 @@ router.post('/companies/import', memUpload.single('file'), wrap(async (req, res)
   const insert = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, email, phone, note, platform, contact_name, source)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'excel')`);
   let added = 0, dup = 0;
+  const byIndustry = {};     // 업종별 신규 등록 수 · 그중 이메일 보유 수
   const run = db.prepare('BEGIN'); run.run();
   try {
     for (const r of rows) {
@@ -152,10 +153,14 @@ router.post('/companies/import', memUpload.single('file'), wrap(async (req, res)
       const note = [r.note, emails.length > 1 ? `추가 이메일: ${emails.slice(1).join(', ')}` : ''].filter(Boolean).join(' / ');
       insert.run(r.name || email || domain, r.website || '', domain, industry, r.category_mid || defMid, r.category_sub || defSub, email, r.phone || '', note, r.platform || platform, r.contact_name || '');
       added++;
+      const indKey = industry || '미분류';
+      const stat = byIndustry[indKey] || (byIndustry[indKey] = { added: 0, withEmail: 0 });
+      stat.added++;
+      if (email) stat.withEmail++;
     }
     db.prepare('COMMIT').run();
   } catch (e) { db.prepare('ROLLBACK').run(); throw e; }
-  res.json({ parsed: rows.length, added, duplicated: dup });
+  res.json({ parsed: rows.length, added, duplicated: dup, byIndustry });
 }));
 
 router.get('/companies/export', (req, res) => {
@@ -269,16 +274,61 @@ function buildRecipients(b) {
     for (const id of b.companyIds) { const c = q.get(id); if (c && c.email) list.push({ company_id: c.id, name: c.name, website: c.website, email: c.email, industry: c.industry }); }
   }
   if (b.manual) {
-    for (const line of String(b.manual).split(/[\n,;]+/)) {
-      const t = line.trim();
-      if (!t) continue;
-      // "업체명 <email>" 또는 "업체명,email" 또는 "email" 형태
-      const m = t.match(/^(.*?)[\s<]*([a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,})>?$/i);
-      if (m) list.push({ name: m[1].replace(/[<>\t,]/g, '').trim(), email: m[2], industry: b.industry || '' });
+    // 직접 입력한 주소: 업체 DB에 같은 이메일이 있으면 업체 정보(담당자 · 업종 · 웹사이트)를 이어 붙인다
+    const byEmail = db.prepare('SELECT id, name, website, industry, contact_name FROM companies WHERE email = ? LIMIT 1');
+    for (const m of parseManualRecipients(b.manual)) {
+      const c = byEmail.get(normalizeEmail(m.email));
+      list.push({
+        company_id: c ? c.id : null,
+        name: m.name || (c ? c.name : ''),
+        website: c ? c.website : '',
+        email: m.email,
+        industry: (c && c.industry) || b.industry || '',
+        contact_name: m.contact || (c ? c.contact_name || '' : ''),
+      });
     }
   }
   return list;
 }
+
+// "메일 주소 대량 기입" 해석 — 한 줄에 한 업체. 지원 형식:
+//   email  /  업체명 <email>  /  업체명, email  /  업체명 | 담당자 | email  /  엑셀에서 붙여넣은 탭 구분 줄
+//   한 줄에 이메일이 여러 개면 각각 따로 등록한다
+function parseManualRecipients(text) {
+  const EMAIL = /[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/gi;
+  const clean = (s) => String(s || '').replace(/[<>()\[\]"']/g, ' ').replace(/\s+/g, ' ').trim();
+  const out = [];
+  for (const raw of String(text || '').split(/[\r\n;]+/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const emails = line.match(EMAIL) || [];
+    if (!emails.length) continue;
+    if (emails.length > 1) { for (const e of emails) out.push({ name: '', contact: '', email: e }); continue; }
+    const angle = line.match(/^(.*)<\s*[^<>\s]+@[^<>\s]+\s*>\s*$/);
+    if (angle) { out.push({ name: clean(angle[1].replace(/[,|\t]+\s*$/, '')), contact: '', email: emails[0] }); continue; }
+    const cells = line.split(/\t|\||,/).map((c) => clean(c.replace(EMAIL, ' '))).filter(Boolean);
+    out.push({ name: cells[0] || '', contact: cells[1] || '', email: emails[0] });
+  }
+  return out;
+}
+
+// 업종별 등록 업체의 이메일 목록 (메일 발송 화면의 자동 입력용)
+router.get('/companies/emails', (req, res) => {
+  const industry = String(req.query.industry || '');
+  const where = industry ? 'WHERE industry = ?' : '';
+  const params = industry ? [industry] : [];
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM companies ${where}`).get(...params).n;
+  const seen = new Set();
+  const rows = [];
+  for (const c of db.prepare(`SELECT name, email, contact_name FROM companies ${where ? where + " AND email <> ''" : "WHERE email <> ''"} ORDER BY name`).all(...params)) {
+    const e = normalizeEmail(c.email);
+    if (!e || seen.has(e)) continue;
+    seen.add(e);
+    rows.push({ name: c.name, email: e, contact_name: c.contact_name || '' });
+  }
+  const withEmail = db.prepare(`SELECT COUNT(*) AS n FROM companies ${where ? where + " AND email <> ''" : "WHERE email <> ''"}`).get(...params).n;
+  res.json({ industry, total, withEmail, noEmail: total - withEmail, rows });
+});
 
 router.post('/mail/preview', (req, res) => {
   const b = req.body || {};

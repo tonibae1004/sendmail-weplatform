@@ -417,9 +417,13 @@
               <label class="check mb"><input type="checkbox" id="mAdv" checked> 등록된 <b>기광고주</b> 전체에게 발송</label><br>
               <label class="check mb"><input type="checkbox" id="mConsent" checked> <b>뉴스레터 수신에 동의한</b> 컨택 업체에게 발송</label><br>
               <label class="check mb"><input type="checkbox" id="mComp"> 선택한 업종의 업체 DB에도 발송 (이메일 보유 업체)</label>` : `
-              <label class="check mb"><input type="checkbox" id="mComp" checked> 선택한 업종의 업체 DB (이메일 보유 업체) 전체</label><br>
+              <label class="check mb"><input type="checkbox" id="mAuto" checked> 업종을 선택하면 <b>업종별 고객 등록</b>에 올린 업체 이메일을 아래 칸에 자동 입력</label><br>
               <label class="check mb"><input type="checkbox" id="mExAdv" checked> 기광고주 제외 (기존 거래 업체는 레퍼런스 발송에서 제외)</label>`}
-            <label class="field mt"><span>메일 주소 대량 기입</span><textarea id="mManual" placeholder="한 줄에 하나씩 입력 (쉼표/세미콜론 구분도 가능)&#10;예)&#10;abc@company.com&#10;업체명 <ceo@brand.co.kr>&#10;브랜드명, hello@brand.com"></textarea><span class="help">업체명을 함께 적으면 본문의 {브랜드명} 자리에 들어갑니다. 담당자명은 엑셀로 등록한 업체 DB의 "담당자" 값이 쓰이고, 없으면 "담당자님"으로 나갑니다.</span></label>
+            <label class="field mt"><span>메일 주소 대량 기입 <span class="tag info" id="mManualCount">0건</span> <span class="small muted" id="mManualWarn" style="font-weight:400"></span></span>
+              <textarea id="mManual" style="min-height:220px" placeholder="업종을 선택하면 등록된 업체 이메일이 자동으로 채워집니다.&#10;직접 입력할 때는 한 줄에 한 업체씩:&#10;abc@company.com&#10;업체명 <ceo@brand.co.kr>&#10;업체명, hello@brand.com&#10;업체명 | 담당자 | mkt@brand.com&#10;(엑셀에서 업체명·담당자·이메일 열을 복사해 붙여넣어도 됩니다)"></textarea>
+              <span class="help" id="mManualInfo">${isNews ? '추가로 보낼 주소를 직접 입력하거나, "업종 DB에서 불러오기"로 선택한 업종의 등록 이메일을 채울 수 있습니다.' : '업종을 선택하면 그 업종으로 등록된 업체 이메일이 자동으로 들어옵니다. 목록에서 지우거나 직접 추가할 수 있습니다.'}</span></label>
+            <div class="inline mb"><button type="button" class="btn btn-sm" id="mLoadDb">업종 DB에서 불러오기</button><button type="button" class="btn btn-sm" id="mClear">비우기</button><a class="btn btn-sm" href="#/manage/customers">업종별 고객 등록으로 이동</a></div>
+            <div class="small muted mb">업체명은 본문의 {브랜드명} 자리에 들어갑니다. 담당자명은 줄에 함께 적었거나 업체 DB에 "담당자" 값이 있으면 그 이름이, 없으면 "담당자님"으로 나갑니다.</div>
             <div class="inline"><button class="btn" id="mPreview">대상 미리보기</button><span id="mPreviewMsg" class="small muted"></span></div>
             <div id="mPreviewBox" class="preview-box mt" hidden></div>
           </div>
@@ -448,11 +452,53 @@
       </div>`;
     const docSel = $('#mDoc', container);
     const fillDocs = () => { const ind = $('#mIndustry', container).value; const list = docs.filter(d => !ind || d.industry === ind); docSel.innerHTML = '<option value="">첨부 없음</option>' + list.map(d => `<option value="${d.id}">[${esc(d.industry)}] ${esc(d.title)} (${esc(d.filename)})</option>`).join(''); if (list.length) docSel.value = list[0].id; };
-    $('#mIndustry', container).onchange = fillDocs; fillDocs();
-    if (!isNews && EXT.bindTemplates) EXT.bindTemplates(container);
+    fillDocs();
+
+    // ---- 메일 주소 대량 기입: 업종 DB 자동 입력 + 건수 표시 ----
+    const manual = $('#mManual', container);
+    let autoText = '';       // 마지막으로 자동 입력한 내용 (직접 고쳤는지 판단)
+    const countManual = () => {
+      const lines = manual.value.split(/[\r\n;]+/).map(l => l.trim()).filter(Boolean);
+      const emails = (manual.value.match(/[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/gi) || []).map(e => e.toLowerCase());
+      const uniq = new Set(emails);
+      const noEmail = lines.filter(l => !/[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i.test(l)).length;
+      $('#mManualCount', container).textContent = `${fmt(uniq.size)}건`;
+      const warn = [];
+      if (emails.length > uniq.size) warn.push(`중복 ${fmt(emails.length - uniq.size)}건은 한 번만 발송`);
+      if (noEmail) warn.push(`이메일을 찾지 못한 줄 ${fmt(noEmail)}개`);
+      $('#mManualWarn', container).textContent = warn.join(' · ');
+    };
+    manual.addEventListener('input', countManual);
+    const loadDb = async (byButton) => {
+      const ind = $('#mIndustry', container).value;
+      const info = $('#mManualInfo', container);
+      if (!ind) { if (byButton) toast('업종을 먼저 선택해 주세요.', 'bad'); return; }
+      const edited = manual.value.trim() && manual.value !== autoText;
+      if (edited && !(await confirmBox(`직접 입력하거나 고친 주소가 있습니다. "${ind}" 업종 DB의 이메일로 바꿀까요?`))) return;
+      try {
+        const d = await api('/companies/emails?industry=' + encodeURIComponent(ind));
+        autoText = d.rows.map(r => `${r.name} <${r.email}>`).join('\n');
+        manual.value = autoText;
+        countManual();
+        info.innerHTML = d.rows.length
+          ? `<b>${esc(ind)}</b> 업종 등록 업체 ${fmt(d.total)}건 중 이메일이 있는 <b>${fmt(d.rows.length)}건</b>을 불러왔습니다.${d.noEmail ? ` 이메일이 없는 ${fmt(d.noEmail)}건은 빠졌습니다.` : ''} 영업정지 · 기광고주는 발송 시 자동 제외됩니다.`
+          : `<b>${esc(ind)}</b> 업종으로 등록된 이메일이 없습니다${d.total ? ` (업체 ${fmt(d.total)}건은 이메일 없음)` : ''}. <a href="#/manage/customers">관리 › 업종별 고객 등록</a>에서 업체 DB를 올리면 여기에 자동으로 채워집니다.`;
+      } catch (e) { toast(e.message, 'bad'); }
+    };
+    $('#mLoadDb', container).onclick = () => loadDb(true);
+    $('#mClear', container).onclick = () => { manual.value = ''; autoText = ''; countManual(); $('#mManualInfo', container).textContent = '주소를 비웠습니다. 업종을 다시 고르거나 "업종 DB에서 불러오기"를 누르면 채워집니다.'; };
+    $('#mIndustry', container).onchange = () => { fillDocs(); if (!isNews && $('#mAuto', container).checked) loadDb(false); };
+    if (!isNews) $('#mAuto', container).onchange = (e) => { if (e.target.checked && !manual.value.trim()) loadDb(false); };
+
+    if (!isNews && EXT.bindTemplates) await EXT.bindTemplates(container);
+    // 업종별 고객 등록 화면에서 "이 업종으로 메일 발송"을 눌러 넘어온 경우 업종을 미리 선택
+    let preset = '';
+    try { preset = sessionStorage.getItem('wp_mail_industry') || ''; sessionStorage.removeItem('wp_mail_industry'); } catch { /* noop */ }
+    if (preset && !isNews && META.industries.includes(preset)) { const sel = $('#mIndustry', container); sel.value = preset; sel.dispatchEvent(new Event('change')); }
+
     const payload = () => ({
       kind, industry: $('#mIndustry', container).value, documentId: docSel.value || null,
-      includeCompanies: $('#mComp', container).checked, includeAdvertisers: isNews && $('#mAdv', container).checked,
+      includeCompanies: isNews && $('#mComp', container).checked, includeAdvertisers: isNews && $('#mAdv', container).checked,
       includeConsented: isNews && $('#mConsent', container).checked,
       excludeAdvertisers: !isNews && $('#mExAdv', container).checked, manual: $('#mManual', container).value,
       senderName: $('#mSender', container).value, senderEmail: $('#mReply', container).value.trim(), subject: $('#mSubject', container).value, body: $('#mBodyText', container).value,
@@ -681,6 +727,8 @@
         <div class="inline mb"><label class="check"><input type="checkbox" id="custAllSheets"> 모든 시트 읽기</label><label class="check"><input type="checkbox" id="custSheetInd"> 시트 이름을 업종으로 사용 (예: 시트명 "뷰티")</label></div>
         <div class="dropzone" id="dzCust" data-text="엑셀 파일을 끌어다 놓거나 클릭 (.xlsx/.xls/.csv)"></div>
         <div class="inline mt"><button class="btn btn-primary" id="custUpload" disabled>등록</button><span class="small muted" id="custMsg"></span></div>
+        <div class="note mt" id="custDone" hidden></div>
+        <div class="small muted mt">등록한 업체의 이메일은 <b>메일 발송</b> 화면에서 해당 업종을 선택하면 "메일 주소 대량 기입" 칸에 자동으로 채워집니다.</div>
       </div>
       <div id="custList"></div>`;
     categorySelects($('#custCat', container));
@@ -690,7 +738,19 @@
       fd.append('industry', $('#custCat [name=industry]', container).value); fd.append('category_mid', $('#custCat [name=category_mid]', container).value); fd.append('category_sub', $('#custCat [name=category_sub]', container).value);
       fd.append('allSheets', $('#custAllSheets', container).checked ? '1' : '0'); fd.append('sheetAsIndustry', $('#custSheetInd', container).checked ? '1' : '0');
       $('#custMsg', container).textContent = '등록 중…';
-      try { const r = await api('/companies/import', { method: 'POST', body: fd }); $('#custMsg', container).textContent = `파일 ${fmt(r.parsed)}행 → 신규 ${fmt(r.added)}건, 중복 ${fmt(r.duplicated)}건`; toast('등록 완료', 'ok'); renderCompanyList($('#custList', container)); } catch (e) { $('#custMsg', container).textContent = ''; toast(e.message, 'bad'); }
+      try {
+        const r = await api('/companies/import', { method: 'POST', body: fd });
+        $('#custMsg', container).textContent = `파일 ${fmt(r.parsed)}행 → 신규 ${fmt(r.added)}건, 중복 ${fmt(r.duplicated)}건`;
+        toast('등록 완료', 'ok');
+        // 업종별 등록 결과 + 그 업종으로 바로 메일 발송
+        const done = $('#custDone', container);
+        const inds = Object.entries(r.byIndustry || {});
+        done.hidden = !inds.length;
+        done.innerHTML = inds.length ? `<b>업종별 등록 결과</b> — 이메일이 있는 업체는 메일 발송 대상에 자동으로 포함됩니다.<div class="inline" style="margin-top:8px">${inds.map(([ind, st]) =>
+          `<span class="chip on">${esc(ind)} ${fmt(st.added)}건 · 이메일 ${fmt(st.withEmail)}건</span>${META.industries.includes(ind) && st.withEmail ? `<button class="btn btn-xs btn-accent" data-send-ind="${esc(ind)}">${esc(ind)} 메일 발송</button>` : ''}`).join('')}</div>` : '';
+        $$('[data-send-ind]', done).forEach(b => b.onclick = () => { try { sessionStorage.setItem('wp_mail_industry', b.dataset.sendInd); } catch { /* noop */ } location.hash = '#/mail/reference'; });
+        renderCompanyList($('#custList', container));
+      } catch (e) { $('#custMsg', container).textContent = ''; toast(e.message, 'bad'); }
     };
     await renderCompanyList($('#custList', container));
   }
