@@ -36,7 +36,9 @@ services:
       - key: GMAIL_APP_PASSWORD
         sync: false          # Gmail 16자리 앱 비밀번호 — 대시보드에서 직접 입력
       - key: MAIL_FROM
-        value: we.veryjiny@gmail.com     # 보낸 사람 주소 (Gmail 계정 주소)
+        value: contact@weplatform.kr     # 보낸 사람 주소 (Gmail에 "다른 주소에서 메일 보내기"로 등록돼 있지 않으면 Gmail이 계정 주소로 바꿔 보냄)
+      - key: MAIL_REPLY_TO
+        value: contact@weplatform.kr     # 회신 받을 주소
       - key: MAIL_FROM_NAME
         value: 위플랫폼
       - key: MAIL_SEND_INTERVAL_MS
