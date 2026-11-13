@@ -44,6 +44,7 @@ let lastChangeAt = 0;
 let dirtySince = 0;
 let lastSaveAt = 0;
 let lastHistoryDay = '';
+const bootAt = Date.now();          // 이 서버가 시작된 시각 (재배포 때 이전 서버와 구분)
 const remoteFiles = new Set();
 
 function cfg() {
@@ -175,7 +176,22 @@ async function saveSnapshot() {
   const gz = zlib.gzipSync(fs.readFileSync(tmp));
   try { fs.unlinkSync(tmp); } catch { /* noop */ }
 
-  const done = await putObject(k('db'), gz, { savedBy: 'auto' });
+  // 재배포 중에는 이전 서버와 새 서버가 잠깐 함께 떠 있다. 더 나중에 시작한 서버가 이미 저장했다면
+  // 이 서버(이전 서버)는 저장을 멈춰 새 서버의 데이터를 덮어쓰지 않는다.
+  const cur = await call('GET', 'meta', { key: k('db') });
+  if (cur.exists) {
+    let m = {};
+    try { m = JSON.parse(cur.meta || '{}'); } catch { /* 예전 형식 */ }
+    if (Number(m.bootAt) > bootAt) {
+      state.enabled = false;
+      state.error = '더 나중에 시작된 서버가 저장을 이어받아 이 서버의 저장을 멈췄습니다.';
+      clearInterval(timer);
+      console.log('[persist] ' + state.error);
+      return;
+    }
+  }
+
+  const done = await putObject(k('db'), gz, { savedBy: 'auto', bootAt });
   state.lastSavedAt = done.updated_at;
   state.lastSize = gz.length;
   lastSaveAt = Date.now();
@@ -230,7 +246,7 @@ async function tick(force = false) {
       try { await saveSnapshot(); } catch (e) { dirtySince = mark; throw e; }
       state.pending = !!dirtySince;
     }
-    state.error = '';
+    if (state.enabled) state.error = '';
   } catch (e) {
     state.error = `보관소 저장 실패: ${e.message}`;
     console.error('[persist] ' + state.error);

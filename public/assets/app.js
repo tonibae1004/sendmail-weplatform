@@ -827,7 +827,14 @@
       pill.hidden = false;
       pill.classList.remove('ok', 'bad');
       if (s.enabled && !s.error) { pill.textContent = `데이터 자동 저장${t ? ' · ' + t : ''}`; pill.classList.add('ok'); pill.title = '발송 내역·업체 DB·자료가 보관소에 자동 저장됩니다'; }
-      else { pill.textContent = s.enabled ? '데이터 저장 오류' : '데이터 보관 꺼짐'; pill.classList.add('bad'); pill.title = s.error || '관리 › API 관리에서 상태를 확인해 주세요'; }
+      else { pill.textContent = s.enabled ? '데이터 저장 오류' : '데이터 보관 꺼짐'; if (s.name) pill.classList.add('bad'); pill.title = s.error || '관리 › API 관리에서 상태를 확인해 주세요'; }
+      // 운영 서버에서 보관이 동작하지 않으면 모든 화면 위에 알린다 (이 상태로 입력한 내용은 서버가 다시 켜질 때 사라진다)
+      const warn = $('#storeWarn');
+      if (warn) {
+        const broken = !!s.name && (!s.enabled || !!s.error);
+        warn.hidden = !broken;
+        if (broken) warn.textContent = `데이터가 보관소에 저장되지 않고 있습니다. 지금 입력하는 내용은 서버가 다시 켜질 때 사라질 수 있습니다. (${s.error || '보관 꺼짐'})`;
+      }
     }).catch(() => {});
   }
 

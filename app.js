@@ -45,7 +45,7 @@ app.get('/healthz', (req, res) => {
     mail.naver = !!(require('./src/db').getConfig('NAVER_CLIENT_ID') && require('./src/db').getConfig('NAVER_CLIENT_SECRET'));
   } catch { /* noop */ }
   const s = persist.status();
-  res.json({ ok: true, mail, storage: { enabled: s.enabled, restored: s.restored, lastSavedAt: s.lastSavedAt, files: s.files, pending: s.pending, error: s.error ? true : false } });
+  res.json({ ok: true, mail, storage: { enabled: s.enabled, restored: s.restored, snapshotSavedAt: s.snapshotSavedAt, lastSavedAt: s.lastSavedAt, files: s.files, pending: s.pending, error: s.error ? true : false } });
 });
 
 // ---- 인증 ----
