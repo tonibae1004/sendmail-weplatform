@@ -1,6 +1,7 @@
 // Gmail 발송 (nodemailer) — 발신·수신 모두 Gmail 계정 하나만 사용한다
 const nodemailer = require('nodemailer');
 const path = require('path');
+const crypto = require('crypto');
 const { db, UPLOAD_DIR, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
 
 function mailProvider() { return 'gmail'; }
@@ -257,7 +258,11 @@ async function runCampaign(cid) {
   const replyTo = (camp.sender_email && camp.sender_email !== SMTP.from ? camp.sender_email : SMTP.replyTo) || undefined;
   for (const s of queue) {
     const vars = mailVars({ company: s.company_name, contact: s.contact_name, industry: s.industry, sender: fromName });
+    // 회신(In-Reply-To)과 맞춰 볼 수 있도록 Message-ID를 직접 정해 기록해 둔다
+    const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(SMTP.from).split('@')[1] || 'weplatform.kr'}>`;
+    try { db.prepare('UPDATE sends SET message_id = ? WHERE id = ?').run(messageId, s.id); } catch { /* 컬럼이 없는 예전 DB */ }
     const mail = {
+      messageId,
       from: `"${fromName}" <${SMTP.from}>`,
       to: s.email,
       replyTo,

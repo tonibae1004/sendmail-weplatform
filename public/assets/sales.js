@@ -280,7 +280,8 @@ window.WP_EXT = function (WP) {
             </div>`)}
 
           ${card('발송 정보', `수신자에게 보이는 보낸 사람: <b>${esc(d.smtp.fromName || '위플랫폼')} &lt;${esc(rewritten ? d.smtp.user : (d.smtp.from || d.smtp.user || '-'))}&gt;</b>${d.smtp.replyTo ? ` · 회신 수신 ${esc(d.smtp.replyTo)}` : ''}`, by('mail'), '',
-            rewritten ? `<div class="note warn" style="margin-top:12px">보낸 사람 주소가 Gmail 계정(${esc(d.smtp.user)})과 다릅니다. Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보내므로, 수신자에게는 Gmail 주소가 표시됩니다. 이 칸을 비우면 Gmail 주소로 그대로 발송합니다.</div>` : '')}
+            (rewritten ? `<div class="note warn" style="margin-top:12px">보낸 사람 주소가 Gmail 계정(${esc(d.smtp.user)})과 다릅니다. Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보내므로, 수신자에게는 Gmail 주소가 표시됩니다. 이 칸을 비우면 Gmail 주소로 그대로 발송합니다.</div>` : '') +
+              (d.smtp.replyTo && d.smtp.replyTo.toLowerCase() !== (d.smtp.user || '').toLowerCase() ? `<div class="note" style="margin-top:12px">수신자의 답장은 <b>${esc(d.smtp.replyTo)}</b>(으)로 갑니다. 사이트가 회신을 자동으로 체크하려면 이 주소로 온 메일이 <b>Gmail 계정(${esc(d.smtp.user || '')}) 받은편지함으로 전달(포워딩)</b>되도록 메일 서비스에서 설정해 두어야 하며, Gmail에서는 이 주소로 온 메일이 스팸함으로 가지 않게 필터를 만들어 두세요.</div>` : ''))}
 
           ${card('수신함', '받은편지함을 자동으로 확인해 발송한 업체의 회신·반송을 발송내역에 반영합니다', by('inbox'))}
           ${card('발송 중계 서버 (Cloudflare Worker)', '해외 서버(Render)에서는 메일 발송 포트가 막혀 있어, 이 중계 서버를 거쳐 Gmail로 발송합니다 (수신은 직접 접속)', by('relay'), testBtn('testRelay', '중계 경유 발송 테스트'))}

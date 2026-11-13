@@ -20,6 +20,8 @@ addColumn('sends', 'audit_status', "TEXT DEFAULT '미작성'");   // 무료진�
 addColumn('sends', 'next_action', "TEXT DEFAULT ''");
 addColumn('sends', 'assignee', "TEXT DEFAULT ''");
 addColumn('sends', 'stage', "TEXT DEFAULT ''");                 // '' | 제안컨택 | 계약
+addColumn('sends', 'message_id', "TEXT DEFAULT ''");           // 발송한 메일의 Message-ID (회신의 In-Reply-To와 맞춰 보는 용도)
+db.exec('CREATE INDEX IF NOT EXISTS idx_sends_message_id ON sends(message_id)');
 db.exec(`
 CREATE TABLE IF NOT EXISTS week_plan (
   week_start TEXT PRIMARY KEY,      -- 그 주 월요일 (YYYY-MM-DD)

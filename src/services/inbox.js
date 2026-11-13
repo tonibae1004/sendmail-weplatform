@@ -64,6 +64,14 @@ function isBounce(fromEmail, subject) {
     || /undeliver|delivery status notification|returned mail|failure notice|delivery failure|반송|배달되지|전송 실패|발송 실패/i.test(subject || '');
 }
 
+// 헤더 값(문자열 또는 mailparser 구조체)에서 이메일 주소만 뽑는다
+function headerEmails(parsed, name) {
+  const v = parsed.headers && parsed.headers.get(name);
+  if (!v) return [];
+  const text = typeof v === 'string' ? v : (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : (x && x.text) || '')).join(' ') : (v.text || JSON.stringify(v)));
+  return splitEmails(text);
+}
+
 // 한 통 처리 → inbox 행 삽입, 회신/반송을 발송내역에 반영
 // opts.alsoOwn: 우리 쪽 주소로 취급할 추가 주소(보낸 사람 주소 등)
 // opts.onlyAddressedTo: 회신·반송이 아닌 일반 메일은 이 주소로 온 것만 저장
@@ -96,10 +104,29 @@ function processMessage(uidl, parsed, ownAddress, opts = {}) {
     }
     // 우리가 보낸 메일과 무관한 반송 알림은 기록하지 않음
     if (!sendId && opts.repliesOnly) return 'ignored';
-  } else if (fromEmail && !ownSet.has(fromEmail)) {
-    const s = findSend.get(fromEmail);
-    // 우리가 보낸 뒤에 온 메일만 회신으로 인정
-    if (s && (!s.sent_at || received >= s.sent_at)) {
+  } else {
+    // 회신 판별 (위에서부터 먼저 맞는 것 사용)
+    //  1) 우리가 보낸 메일의 Message-ID가 In-Reply-To/References에 들어 있음 — 다른 주소·다른 사람이 답장해도 인식
+    //  2) 보낸 사람 주소가 발송 대상 — contact@ 등에서 전달(포워딩)되며 From이 바뀐 경우를 위해
+    //     Reply-To, X-Original-From, Resent-From 등에 남은 원래 보낸 사람 주소도 후보로 본다
+    let s = null;
+    const refs = [parsed.inReplyTo, ...[].concat(parsed.references || [])].filter(Boolean).map((x) => String(x).trim());
+    if (refs.length) {
+      const byRef = db.prepare("SELECT * FROM sends WHERE message_id = ? AND status = 'sent' LIMIT 1");
+      for (const r of refs) { const hit = byRef.get(r); if (hit) { s = hit; break; } }
+    }
+    let replyFrom = fromEmail;
+    if (!s) {
+      const candidates = [fromEmail, ...addrs(parsed.replyTo),
+        ...['x-original-from', 'x-original-sender', 'x-forwarded-for', 'x-forwarded-from', 'resent-from', 'x-beenthere'].flatMap((h) => headerEmails(parsed, h))]
+        .filter((a) => a && !ownSet.has(a));
+      for (const a of Array.from(new Set(candidates))) {
+        const hit = findSend.get(a);
+        // 우리가 보낸 뒤에 온 메일만 회신으로 인정
+        if (hit && (!hit.sent_at || received >= hit.sent_at)) { s = hit; replyFrom = a; break; }
+      }
+    }
+    if (s) {
       kind = 'reply';
       sendId = s.id; campaignId = s.campaign_id; company = s.company_name;
       if (s.reply_status === '미응답') {
@@ -107,7 +134,7 @@ function processMessage(uidl, parsed, ownAddress, opts = {}) {
           .run(('자동 반영: ' + subject).slice(0, 200), received, s.id);
       }
       const r = db.prepare("INSERT INTO inquiries(type, company, name, email, industry, message, source, status) VALUES ('회신', ?, ?, ?, ?, ?, 'mail', '신규')")
-        .run(company || fromName, fromName, fromEmail, s.industry || '', `[${subject}]\n${snippet}`);
+        .run(company || fromName, fromName, replyFrom, s.industry || '', `[${subject}]\n${snippet}`);
       inquiryId = Number(r.lastInsertRowid);
     }
   }
