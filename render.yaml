@@ -5,7 +5,8 @@ services:
     name: weplatform-sales
     runtime: node
     region: singapore
-    plan: free               # free: 15분 미접속 시 절전, 재배포 시 업로드 파일·DB 초기화
+    plan: free               # free: 15분 미접속 시 절전. 재시작·재배포 때 디스크가 비워지므로
+                             #       DB·업로드 파일은 Cloudflare 보관소(DATA_STORE_KEY)에 자동 저장하고 켜질 때 되살린다
                              # 주의: free 플랜은 외부 SMTP 포트(25·465·587)가 차단됨 → MAIL_RELAY_URL/MAIL_RELAY_SECRET(Cloudflare Worker 중계)로 발송
                              # 항상 켜두려면 plan: starter 로 바꾸고 아래 disk 블록의 주석을 해제하세요 (결제 카드 필요)
     # disk:
@@ -48,6 +49,9 @@ services:
         value: https://weplatform-mail-relay.tonibae1004.workers.dev
       - key: MAIL_RELAY_SECRET
         sync: false
+      # ---- 데이터 보관: 같은 Worker의 D1 보관소에 DB 스냅샷·업로드 파일을 자동 저장 (주소·비밀키는 위 중계 서버 값을 함께 사용) ----
+      - key: DATA_STORE_KEY
+        value: weplatform-prod
       - key: NAVER_CLIENT_ID
         value: ZShEASHiyQbq9rfvCGKa
       - key: NAVER_CLIENT_SECRET

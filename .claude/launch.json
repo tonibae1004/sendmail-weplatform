@@ -12,6 +12,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["-e", "process.env.PORT='3100';process.env.DATA_DIR=require('path').join(require('os').tmpdir(),'wp-demo');process.env.POP3_POLL_MINUTES='0';process.env.MAIL_RELAY_URL='';require('./server.js')"],
       "port": 3100
+    },
+    {
+      "name": "weplatform-store-test",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["-e", "const fs=require('fs'),p=require('path');process.env.PORT='3101';process.env.DATA_DIR=p.join(require('os').tmpdir(),'wp-store-test-'+Date.now());process.env.INBOX_POLL_MINUTES='0';process.env.MAIL_RELAY_URL='';process.env.DATA_STORE_URL='http://127.0.0.1:8787';process.env.DATA_STORE_KEY='ui-test';process.env.DATA_STORE_SECRET=(fs.readFileSync('relay/.dev.vars','utf8').match(/^RELAY_SECRET=(.*)$/m)||[])[1].trim();require('./server.js')"],
+      "port": 3101
     }
   ]
 }

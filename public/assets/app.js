@@ -816,6 +816,19 @@
     pill.textContent = META.smtp.configured ? `${name} ${META.smtp.user}${META.smtp.mode === 'relay' ? ' · 중계' : ''}` : '메일 계정 미설정';
     pill.classList.remove('ok', 'bad');
     pill.classList.add(META.smtp.configured ? 'ok' : 'bad');
+    refreshStorePill();
+  }
+  // 데이터 보관 상태 (자동 저장이 꺼져 있거나 오류면 빨갛게 표시)
+  function refreshStorePill() {
+    const pill = $('#storePill');
+    if (!pill) return;
+    api('/storage').then((s) => {
+      const t = s.lastSavedAt ? new Date(s.lastSavedAt).toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit' }) : '';
+      pill.hidden = false;
+      pill.classList.remove('ok', 'bad');
+      if (s.enabled && !s.error) { pill.textContent = `데이터 자동 저장${t ? ' · ' + t : ''}`; pill.classList.add('ok'); pill.title = '발송 내역·업체 DB·자료가 보관소에 자동 저장됩니다'; }
+      else { pill.textContent = s.enabled ? '데이터 저장 오류' : '데이터 보관 꺼짐'; pill.classList.add('bad'); pill.title = s.error || '관리 › API 관리에서 상태를 확인해 주세요'; }
+    }).catch(() => {});
   }
 
   // 확장 화면(sales.js) 연결
@@ -830,6 +843,7 @@
   async function init() {
     try { META = await api('/meta'); } catch { return; }
     refreshPill();
+    setInterval(refreshStorePill, 30000);
     api('/inquiries?status=신규').then(d => { $('#inqBadge').hidden = !d.newCount; }).catch(() => {});
     $('#logoutBtn').onclick = async () => { await api('/logout', { method: 'POST' }); location.href = '/login.html'; };
     $('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');

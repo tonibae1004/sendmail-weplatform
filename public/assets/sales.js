@@ -244,6 +244,8 @@ window.WP_EXT = function (WP) {
   ext.renderApiSettings = async (container) => {
     const draw = async () => {
       const d = await api('/settings');
+      const st = await api('/storage').catch(() => ({ enabled: false, error: '보관 상태를 확인하지 못했습니다.' }));
+      const when = (iso) => { const t = new Date(iso); return isNaN(t) ? '-' : t.toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
       const by = (g) => d.fields.filter(f => f.group === g);
       const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', f.def || /REPLY_TO|MAIL_FROM$/.test(f.key) ? '' : 'bad');
       const input = (f) => `<label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><input name="${f.key}" value="${esc(f.value)}" placeholder="${esc(f.def || '')}" ${f.secret ? 'autocomplete="new-password"' : ''}><span class="help mono">${f.key}</span></label>`;
@@ -254,7 +256,18 @@ window.WP_EXT = function (WP) {
 
       container.innerHTML = `
         <div class="note">여기서 저장한 값은 환경변수보다 <b>우선</b> 적용되며 바로 반영됩니다. 비워 두면 Render 환경변수 값으로 돌아갑니다. 비밀 값은 가려서 표시되며, 바꾸려면 새 값을 입력하세요.<br>
-        <span class="small muted">Render free 플랜은 재배포 시 화면에서 저장한 값이 사라집니다. 오래 쓸 값은 Render 대시보드의 Environment에도 넣어 두세요.</span></div>
+        <span class="small muted">${st.enabled ? '여기서 저장한 값도 아래 데이터 보관소에 함께 저장되어 재배포 뒤에도 유지됩니다.' : '데이터 보관이 꺼져 있으면 재배포 시 화면에서 저장한 값이 사라집니다. 오래 쓸 값은 Render 대시보드의 Environment에도 넣어 두세요.'}</span></div>
+        <div class="card"><div class="card-head"><div><h2>데이터 보관</h2><div class="sub">발송 내역 · 업체 DB · 등록 자료 · 대시보드 기록 · 화면 설정을 Cloudflare 보관소에 자동 저장하고, 서버가 다시 켜질 때 되살립니다</div></div>
+          <div class="inline"><button type="button" class="btn btn-sm" id="storeSave" ${st.enabled ? '' : 'disabled'}>지금 저장</button><span class="small" id="storeSaveMsg"></span></div></div>
+          ${st.enabled ? `<div class="note ${st.error ? 'warn' : ''}" style="margin-top:12px">
+              <ul style="margin:0 0 0 18px;padding:0;line-height:1.8">
+                <li>상태: <b>${st.error ? '저장 오류' : '자동 저장 중'}</b>${st.pending ? ' · 저장 대기 중인 변경 있음' : ''}${st.error ? ` — ${esc(st.error)}` : ''}</li>
+                <li>마지막 저장: <b>${st.lastSavedAt ? esc(when(st.lastSavedAt)) : '아직 없음'}</b>${st.lastSize ? ` · ${fmt(Math.max(1, Math.round(st.lastSize / 1024)))}KB` : ''} · 첨부 자료 ${fmt(st.files)}개</li>
+                <li>이번 서버 시작 때: ${st.restored === 'snapshot' ? `보관본(${esc(when(st.snapshotSavedAt))} 저장분)을 불러왔습니다` : '보관본이 없어 새로 시작했습니다'}</li>
+                <li>변경이 생기면 수십 초 안에 자동 저장되며, 날짜별 사본을 14일간 따로 보관합니다.</li>
+              </ul></div>`
+            : `<div class="note warn" style="margin-top:12px">데이터 보관이 꺼져 있습니다. ${esc(st.error || '환경변수 DATA_STORE_KEY가 설정되지 않았습니다 (로컬 개발 환경에서는 꺼져 있는 것이 정상입니다).')}<br>이 상태에서는 서버가 다시 켜질 때 데이터가 사라집니다.</div>`}
+        </div>
         <form id="setForm">
           ${card('Gmail 계정 (발신 · 수신)', `보내는 서버 smtp.gmail.com : 465 (SSL) · 받는 서버 imap.gmail.com : 993 (SSL) · 현재 계정 <b>${esc(d.smtp.user || '미설정')}</b>`, by('gmail'),
             testBtn('testGmailSend', '발송 연결 테스트') + testBtn('testGmailRecv', '수신 연결 테스트'), `
@@ -288,6 +301,7 @@ window.WP_EXT = function (WP) {
         try { msg.textContent = await fn(); msg.style.color = 'var(--ok)'; } catch (err) { msg.textContent = '실패: ' + err.message; msg.style.color = 'var(--bad)'; }
         btn.disabled = false;
       }; };
+      runTest('storeSave', async () => { const r = await api('/storage/save', { method: 'POST', body: {} }); WP.refreshPill(); toast(`보관소에 저장했습니다 (${when(r.lastSavedAt)})`, 'ok'); setTimeout(draw, 300); return ''; });
       runTest('testGmailSend', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `Gmail 발송 로그인 성공${d.smtp.mode === 'relay' ? ' (중계 서버 경유)' : ''}`; });
       runTest('testGmailRecv', async () => { const r = await api('/settings/test-inbox', { method: 'POST', body: {} }); return `Gmail 수신 로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
       runTest('testRelay', async () => { if (d.smtp.mode !== 'relay') throw new Error('중계 서버 주소를 저장한 뒤 다시 눌러 주세요.'); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return '중계 서버 → Gmail 로그인 성공'; });

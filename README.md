@@ -41,13 +41,13 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 3. 생성 중 `ADMIN_PASSWORD`, `GMAIL_APP_PASSWORD`(Gmail 앱 비밀번호), `MAIL_RELAY_SECRET`, 필요 시 `NAVER_CLIENT_SECRET` 값을 입력합니다.
 4. 배포가 끝나면 `https://weplatform-sales.onrender.com` 형태의 URL로 접속할 수 있습니다.
 
-- 현재 `render.yaml`은 **free 플랜**입니다. 15분 미접속 시 절전되어 첫 접속이 느리고, 재배포 시 업로드 파일/DB가 초기화됩니다(영업금지·기광고주 시드는 자동 재적재). 관리 → 백업으로 주기적으로 JSON 백업을 받아두세요.
+- 현재 `render.yaml`은 **free 플랜**입니다. 15분 미접속 시 절전되어 첫 접속이 느립니다. 무료 플랜은 재시작·재배포 때 디스크가 비워지므로, DB와 업로드 파일은 아래 "데이터 보관"에 따라 Cloudflare 보관소에 자동 저장하고 서버가 켜질 때 되살립니다.
 - **free 플랜은 SMTP에 직접 접속할 수 없습니다.** Render가 무료 웹 서비스의 외부 SMTP 포트(25·465·587)를 차단하므로, 아래 "발송 중계 서버"를 거쳐 Gmail로 발송합니다 (starter 이상이면 중계 없이 직접 접속 가능).
 - **항상 접속** 되려면 결제 카드를 등록한 뒤 `plan: starter`로 바꾸고 `disk` 블록 주석을 해제하고 `DATA_DIR`을 `/var/data`로 바꿔 푸시하면 됩니다.
 
 ## 환경변수
 
-`.env.example` 참고. 아래 값은 모두 **관리 → API 관리** 화면에서도 입력할 수 있으며, 화면 설정이 환경변수보다 우선합니다(free 플랜은 재배포 시 화면 설정이 초기화되므로 환경변수에도 등록 권장). 핵심 항목:
+`.env.example` 참고. 아래 값은 모두 **관리 → API 관리** 화면에서도 입력할 수 있으며, 화면 설정이 환경변수보다 우선합니다. 핵심 항목:
 
 | 키 | 설명 |
 | --- | --- |
@@ -55,6 +55,8 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 | GMAIL_USER / GMAIL_APP_PASSWORD | 발신·수신 Gmail 계정과 16자리 앱 비밀번호 |
 | MAIL_FROM / MAIL_FROM_NAME / MAIL_REPLY_TO | 보낸 사람 주소(기본 Gmail 계정) · 표시 이름 · 회신 받을 주소 |
 | MAIL_RELAY_URL / MAIL_RELAY_SECRET | 발송 중계 Worker 주소와 비밀키 |
+| DATA_STORE_KEY | 데이터 보관 이름(예: `weplatform-prod`). 넣으면 DB·업로드 파일을 보관소에 자동 저장. 비우면 끔(로컬 개발) |
+| DATA_STORE_URL / DATA_STORE_SECRET | 보관소 주소·비밀키. 비우면 `MAIL_RELAY_URL` / `MAIL_RELAY_SECRET` 값을 사용 |
 | INBOX_POLL_MINUTES / INBOX_STORE_ALL | 받은편지함 자동 확인 간격(분) · 회신·반송 외 메일 기록 여부 |
 | DATA_DIR | DB·업로드 파일 저장 경로 (Render 디스크 `/var/data`) |
 | BLOCKED_SHEET_CSV / ADVERTISER_SHEET_CSV | 구글 시트 CSV export URL (시트 공유: 링크가 있는 모든 사용자) |
@@ -71,6 +73,17 @@ Node.js 24 이상이 필요합니다 (내장 `node:sqlite` 사용, 네이티브 
 - 기본적으로 발송한 업체의 회신·반송만 수신함에 기록하고, 받은편지함의 다른 메일은 저장하지 않습니다. 모든 메일을 기록하려면 `INBOX_STORE_ALL=true`.
 - 메일은 서버에서 삭제하거나 읽음 처리하지 않고 머리글과 본문 앞부분만 읽습니다. 최초 연결 시에는 최근 100통만 확인합니다.
 - 인증이 거부되면 계정 잠금을 막기 위해 설정을 바꾸기 전까지 자동 재시도를 멈춥니다.
+
+## 데이터 보관 (Cloudflare D1)
+
+Render 무료 플랜은 절전에서 깨어나거나 재배포될 때 디스크가 비워집니다. 그래서 사이트는 DB 전체(발송 내역·업체 DB·대시보드 기록·화면 설정)와 등록한 자료 파일을 발송 중계 Worker에 연결된 D1 보관소(`weplatform-store`)에 저장합니다.
+
+- 변경이 생기면 수십 초 안에 자동 저장합니다 (변경이 멎고 8초 뒤, 계속 바뀌는 중이면 45초마다). 서버가 종료 신호를 받으면 마지막으로 한 번 더 저장합니다.
+- 서버가 켜질 때 보관본을 내려받은 뒤에 DB를 엽니다. 보관소에 접속하지 못하면 빈 DB가 보관본을 덮어쓰지 않도록 저장을 끈 채로 시작하고, 화면 왼쪽 아래와 관리 → API 관리 → 데이터 보관에 오류를 표시합니다.
+- 날짜별 사본(그날의 첫 저장분)을 14일간 따로 보관합니다 (`<DATA_STORE_KEY>/history/날짜`).
+- 켜는 방법: Render 환경변수 `DATA_STORE_KEY`(render.yaml에 포함). 주소와 비밀키는 **환경변수** `MAIL_RELAY_URL` / `MAIL_RELAY_SECRET`을 함께 씁니다 (화면에서 저장한 값은 DB를 열기 전이라 쓸 수 없습니다).
+- 관리 → API 관리 → 데이터 보관에서 마지막 저장 시각을 확인하고 "지금 저장"을 누를 수 있습니다. 관리 → 백업(JSON)은 별도 보관용으로 계속 쓸 수 있습니다.
+- 보관소를 처음 만들 때: `cd relay` → `npx wrangler d1 create weplatform-store` → 출력된 `database_id`를 `wrangler.toml`에 넣고 `npx wrangler deploy`. 표는 Worker가 처음 호출될 때 스스로 만듭니다.
 
 ## 발송 중계 서버 (Cloudflare Worker)
 

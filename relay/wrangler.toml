@@ -9,5 +9,12 @@ workers_dev = true
 # 이 Worker가 접속을 대신해 주는 발송 서버 (그 외 호스트는 거부)
 ALLOWED_HOSTS = "smtp.gmail.com"
 
+# 사이트 데이터 보관소 (Cloudflare D1 무료 플랜). Render 무료 플랜은 재시작·재배포 때 디스크가 비워지므로
+# 사이트가 DB 스냅샷과 업로드 파일을 여기에 올려 두고, 켜질 때 다시 내려받는다. (/store/* 경로)
+[[d1_databases]]
+binding = "STORE"
+database_name = "weplatform-store"
+database_id = "e4caa171-c16c-4e20-8914-8d2b48ece1b6"
+
 [observability]
 enabled = true

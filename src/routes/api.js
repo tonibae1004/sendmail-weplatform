@@ -665,6 +665,15 @@ router.post('/inbox/fetch', wrap(async (req, res) => {
 }));
 router.delete('/inbox/:id', (req, res) => { db.prepare('DELETE FROM inbox WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
 
+// ---------- 데이터 보관 (자동 저장 상태 / 지금 저장) ----------
+router.get('/storage', (req, res) => res.json(require('../services/persist').status()));
+router.post('/storage/save', wrap(async (req, res) => {
+  const s = await require('../services/persist').flush({ always: true });
+  if (!s.enabled) return res.status(400).json({ error: s.error || '데이터 보관이 설정되지 않았습니다.' });
+  if (s.error) return res.status(502).json({ error: s.error });
+  res.json(s);
+}));
+
 // ---------- 백업 / 복원 ----------
 router.get('/backup', (req, res) => {
   const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates'];

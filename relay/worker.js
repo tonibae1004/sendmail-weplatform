@@ -177,6 +177,87 @@ async function handleSend(request, env) {
   }
 }
 
+// ---------- 데이터 보관소 (/store/*) ----------
+// 사이트가 DB 스냅샷·업로드 파일을 base64 조각으로 나눠 올린다. 조각을 모두 올린 뒤 commit 해야 현재 버전이 바뀌므로
+// 올리는 도중 사이트가 꺼져도 직전 버전이 그대로 남는다.
+//   GET  /store/meta?key=                       : 현재 버전 정보
+//   PUT  /store/chunk?key=&version=&seq=        : 조각 올리기 (본문 = base64 텍스트)
+//   GET  /store/chunk?key=&version=&seq=        : 조각 내려받기
+//   POST /store/commit?key=&version=&chunks=&size=&meta= : 새 버전 확정 + 이전 버전 조각 삭제
+//   GET  /store/list?prefix=                    : 키 목록
+//   POST /store/delete?key=                     : 삭제
+const MAX_CHUNK_CHARS = 1500000;             // D1 한 칸 한도(2MB)보다 작게
+let storeReady = false;
+
+async function ensureStore(env) {
+  if (storeReady) return;
+  await env.STORE.batch([
+    env.STORE.prepare('CREATE TABLE IF NOT EXISTS objects (key TEXT PRIMARY KEY, version TEXT NOT NULL, chunks INTEGER NOT NULL, size INTEGER NOT NULL, meta TEXT, updated_at TEXT NOT NULL)'),
+    env.STORE.prepare('CREATE TABLE IF NOT EXISTS chunks (key TEXT NOT NULL, version TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (key, version, seq))'),
+  ]);
+  storeReady = true;
+}
+
+async function handleStore(request, env, url) {
+  if (!env.STORE) return json({ ok: false, stage: 'store', error: '보관소(D1)가 연결되지 않았습니다.' }, 500);
+  await ensureStore(env);
+  const op = url.pathname.slice('/store/'.length);
+  const q = url.searchParams;
+  const key = q.get('key') || '';
+  const version = q.get('version') || '';
+  const seq = Number(q.get('seq'));
+  const method = request.method;
+  const bad = (message) => json({ ok: false, stage: 'request', error: message }, 400);
+  const needKey = () => !key || key.length > 400;
+
+  if (op === 'meta' && method === 'GET') {
+    if (needKey()) return bad('key가 필요합니다.');
+    const row = await env.STORE.prepare('SELECT version, chunks, size, meta, updated_at FROM objects WHERE key = ?').bind(key).first();
+    return json(row ? { ok: true, exists: true, ...row } : { ok: true, exists: false });
+  }
+  if (op === 'chunk' && method === 'PUT') {
+    if (needKey() || !version || !Number.isInteger(seq) || seq < 0) return bad('key/version/seq가 필요합니다.');
+    const data = await request.text();
+    if (!data || data.length > MAX_CHUNK_CHARS) return bad('조각 크기가 잘못되었습니다.');
+    await env.STORE.prepare('INSERT OR REPLACE INTO chunks(key, version, seq, data) VALUES (?, ?, ?, ?)').bind(key, version, seq, data).run();
+    return json({ ok: true });
+  }
+  if (op === 'chunk' && method === 'GET') {
+    if (needKey() || !version || !Number.isInteger(seq)) return bad('key/version/seq가 필요합니다.');
+    const row = await env.STORE.prepare('SELECT data FROM chunks WHERE key = ? AND version = ? AND seq = ?').bind(key, version, seq).first();
+    if (!row) return json({ ok: false, stage: 'store', error: '조각이 없습니다.' }, 404);
+    return new Response(row.data, { headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } });
+  }
+  if (op === 'commit' && method === 'POST') {
+    const chunks = Number(q.get('chunks'));
+    const size = Number(q.get('size'));
+    if (needKey() || !version || !Number.isInteger(chunks) || chunks < 1 || !Number.isInteger(size)) return bad('key/version/chunks/size가 필요합니다.');
+    const have = await env.STORE.prepare('SELECT COUNT(*) AS n FROM chunks WHERE key = ? AND version = ?').bind(key, version).first();
+    if (!have || have.n !== chunks) return json({ ok: false, stage: 'store', error: `조각 수가 맞지 않습니다 (${have ? have.n : 0}/${chunks}).` }, 409);
+    const now = new Date().toISOString();
+    await env.STORE.batch([
+      env.STORE.prepare('INSERT INTO objects(key, version, chunks, size, meta, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET version = excluded.version, chunks = excluded.chunks, size = excluded.size, meta = excluded.meta, updated_at = excluded.updated_at')
+        .bind(key, version, chunks, size, q.get('meta') || '', now),
+      env.STORE.prepare('DELETE FROM chunks WHERE key = ? AND version <> ?').bind(key, version),
+    ]);
+    return json({ ok: true, version, updated_at: now });
+  }
+  if (op === 'list' && method === 'GET') {
+    const prefix = q.get('prefix') || '';
+    const { results } = await env.STORE.prepare('SELECT key, size, updated_at FROM objects WHERE key >= ? AND key < ? ORDER BY key LIMIT 5000').bind(prefix, prefix + '￿').all();
+    return json({ ok: true, items: results || [] });
+  }
+  if (op === 'delete' && method === 'POST') {
+    if (needKey()) return bad('key가 필요합니다.');
+    await env.STORE.batch([
+      env.STORE.prepare('DELETE FROM objects WHERE key = ?').bind(key),
+      env.STORE.prepare('DELETE FROM chunks WHERE key = ?').bind(key),
+    ]);
+    return json({ ok: true });
+  }
+  return json({ ok: false, error: 'not found' }, 404);
+}
+
 const ROUTES = {
   '/verify': (request, env) => handleVerify(request, env),
   '/send': (request, env) => handleSend(request, env),
@@ -186,8 +267,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/') return json({ ok: true, service: 'weplatform-mail-relay' });
-    const route = ROUTES[url.pathname];
-    if (request.method !== 'POST' || !route) return json({ ok: false, error: 'not found' }, 404);
+    const isStore = url.pathname.startsWith('/store/');
+    const route = isStore ? (req, e) => handleStore(req, e, url) : ROUTES[url.pathname];
+    if (!route || (!isStore && request.method !== 'POST')) return json({ ok: false, error: 'not found' }, 404);
 
     if (!env.RELAY_SECRET) return json({ ok: false, stage: 'relay', error: '중계 서버에 RELAY_SECRET이 설정되지 않았습니다.' }, 500);
     const auth = request.headers.get('authorization') || '';

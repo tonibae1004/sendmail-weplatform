@@ -1,13 +1,11 @@
 // SQLite (node:sqlite 내장) 기반 데이터 계층
 const { DatabaseSync } = require('node:sqlite');
 const fs = require('fs');
-const path = require('path');
+const { DATA_DIR, UPLOAD_DIR, DB_FILE } = require('./paths');
 
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
-const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-const db = new DatabaseSync(path.join(DATA_DIR, 'app.db'));
+const db = new DatabaseSync(DB_FILE);
 db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA foreign_keys = ON');
 
