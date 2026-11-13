@@ -41,8 +41,10 @@ services:
         value: contact@weplatform.kr     # 회신 받을 주소
       - key: MAIL_FROM_NAME
         value: 위플랫폼
+      - key: MAIL_CONCURRENCY
+        value: "5"             # 동시에 보내는 메일 수
       - key: MAIL_SEND_INTERVAL_MS
-        value: "1500"
+        value: "200"           # 동시 발송 한 줄마다의 대기(ms)
       - key: BLOCKED_SHEET_CSV
         value: https://docs.google.com/spreadsheets/d/1HiPS_shPYzOQsdku3aeCy4DJDQwFNHgNkHyZdU12xy8/export?format=csv&gid=1264666892
       - key: ADVERTISER_SHEET_CSV

@@ -1,6 +1,7 @@
 // Gmail 발송 (nodemailer) — 발신·수신 모두 Gmail 계정 하나만 사용한다
 const nodemailer = require('nodemailer');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const { db, UPLOAD_DIR, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
 
@@ -23,7 +24,9 @@ function smtpConfig() {
     from,
     // 회신 받을 주소: 지정값 우선. 보낸 사람 주소가 Gmail 계정과 다르면 회신이 Gmail 받은편지함으로 오게 한다
     replyTo: getConfig('MAIL_REPLY_TO') || (user && normalizeEmail(from) !== normalizeEmail(user) ? user : ''),
-    interval: Number(getConfig('MAIL_SEND_INTERVAL_MS') || 1500),
+    // 발송 간격(ms, 동시 발송 한 줄마다)과 동시 발송 수. 예전 기본값 1500은 느려서 새 기본값으로 취급한다
+    interval: (() => { const v = String(getConfig('MAIL_SEND_INTERVAL_MS')).trim(); return v === '' || v === '1500' || isNaN(Number(v)) ? 200 : Math.max(0, Number(v)); })(),
+    concurrency: (() => { const v = Number(getConfig('MAIL_CONCURRENCY')); return Math.min(8, Math.max(1, Number.isFinite(v) && v > 0 ? Math.floor(v) : 5)); })(),
     // 중계 서버(Cloudflare Worker) — 설정되어 있으면 SMTP에 직접 접속하지 않고 HTTPS로 넘긴다
     relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
     relaySecret: getConfig('MAIL_RELAY_SECRET'),
@@ -101,14 +104,14 @@ function getTransporter() {
     if (!SMTP.relaySecret) throw new Error('중계 서버 주소는 있지만 중계 비밀키(MAIL_RELAY_SECRET)가 없습니다. 관리 > API 관리에서 등록해 주세요.');
     return relaySender(SMTP);
   }
-  const key = JSON.stringify([SMTP.host, SMTP.port, SMTP.secure, SMTP.user, SMTP.pass]);
+  const key = JSON.stringify([SMTP.host, SMTP.port, SMTP.secure, SMTP.user, SMTP.pass, SMTP.concurrency]);
   if (!transporter || key !== transporterKey) {
     if (transporter) { try { transporter.close(); } catch { /* noop */ } }
     transporterKey = key;
     transporter = nodemailer.createTransport({
       host: SMTP.host, port: SMTP.port, secure: SMTP.secure,
       auth: { user: SMTP.user, pass: SMTP.pass },
-      pool: true, maxConnections: 1, maxMessages: 50,
+      pool: true, maxConnections: SMTP.concurrency, maxMessages: 50,
       connectionTimeout: 20000, greetingTimeout: 20000, socketTimeout: 60000,
     });
   }
@@ -119,7 +122,7 @@ function smtpStatus() {
   const SMTP = smtpConfig();
   return {
     provider: SMTP.provider, replyTo: SMTP.replyTo,
-    host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval,
+    host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval, concurrency: SMTP.concurrency,
     configured: !!(SMTP.user && SMTP.pass),
     mode: SMTP.relayUrl ? 'relay' : 'direct', relayUrl: SMTP.relayUrl,
   };
@@ -256,39 +259,66 @@ async function runCampaign(cid) {
   const queue = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
   const fromName = camp.sender_name || SMTP.fromName;
   const replyTo = (camp.sender_email && camp.sender_email !== SMTP.from ? camp.sender_email : SMTP.replyTo) || undefined;
-  for (const s of queue) {
-    const vars = mailVars({ company: s.company_name, contact: s.contact_name, industry: s.industry, sender: fromName });
-    // 회신(In-Reply-To)과 맞춰 볼 수 있도록 Message-ID를 직접 정해 기록해 둔다
-    const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(SMTP.from).split('@')[1] || 'weplatform.kr'}>`;
-    try { db.prepare('UPDATE sends SET message_id = ? WHERE id = ?').run(messageId, s.id); } catch { /* 컬럼이 없는 예전 DB */ }
-    const mail = {
-      messageId,
-      from: `"${fromName}" <${SMTP.from}>`,
-      to: s.email,
-      replyTo,
-      subject: applyTemplate(camp.subject, vars),
-      html: bodyToHtml(camp.body, vars),
-      text: applyTemplate(camp.body, vars).replace(/<[^>]+>/g, ''),
-      attachments: doc ? [{ filename: doc.filename, path: path.join(UPLOAD_DIR, doc.stored) }] : [],
-    };
-    try {
-      await t.sendMail(mail);
-      db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime') WHERE id = ?").run(s.id);
-      db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
-    } catch (e) {
-      const reason = explainSmtpError(e);
-      db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
-      db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
-      // 인증 실패·중계 서버 장애는 모든 수신자에게 동일하게 실패하므로 캠페인을 중단하고 남은 건은 대기 상태로 둠
-      if (/인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay))) {
-        db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(reason.slice(0, 500), cid);
-        running.delete(cid);
-        return;
-      }
+  // 첨부 파일은 한 번만 읽어 모든 수신자에게 재사용한다 (메일마다 디스크에서 다시 읽지 않음)
+  let attachments = [];
+  if (doc) {
+    try { attachments = [{ filename: doc.filename, content: fs.readFileSync(path.join(UPLOAD_DIR, doc.stored)) }]; }
+    catch (e) {
+      db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run('첨부 자료 파일을 읽지 못했습니다: ' + e.message, cid);
+      running.delete(cid); return;
     }
-    await new Promise(r => setTimeout(r, SMTP.interval));
   }
-  db.prepare("UPDATE campaigns SET status = 'done', finished_at = datetime('now','localtime') WHERE id = ?").run(cid);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 일시적인 거절(4xx: "잠시 후 다시 시도")은 아무것도 전달되지 않은 상태이므로 간격을 두고 다시 시도한다
+  const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
+  const sendWithRetry = async (mail) => {
+    for (let attempt = 1; ; attempt++) {
+      try { return await t.sendMail(mail); }
+      catch (e) { if (attempt >= 3 || !isTemporary(e)) throw e; await sleep(2000 * attempt); }
+    }
+  };
+
+  // 동시에 여러 통을 보낸다 (SMTP 연결·로그인 대기를 겹쳐서 전체 시간을 줄임). 한 줄은 앞사람이 끝나야 다음 사람으로 넘어간다.
+  let next = 0;
+  let aborted = false;
+  async function lane() {
+    while (!aborted) {
+      const s = queue[next++];
+      if (!s) return;
+      const vars = mailVars({ company: s.company_name, contact: s.contact_name, industry: s.industry, sender: fromName });
+      // 회신(In-Reply-To)과 맞춰 볼 수 있도록 Message-ID를 직접 정해 기록해 둔다
+      const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(SMTP.from).split('@')[1] || 'weplatform.kr'}>`;
+      try { db.prepare('UPDATE sends SET message_id = ? WHERE id = ?').run(messageId, s.id); } catch { /* 컬럼이 없는 예전 DB */ }
+      const mail = {
+        messageId,
+        from: `"${fromName}" <${SMTP.from}>`,
+        to: s.email,
+        replyTo,
+        subject: applyTemplate(camp.subject, vars),
+        html: bodyToHtml(camp.body, vars),
+        text: applyTemplate(camp.body, vars).replace(/<[^>]+>/g, ''),
+        attachments,
+      };
+      try {
+        await sendWithRetry(mail);
+        db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime') WHERE id = ?").run(s.id);
+        db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
+      } catch (e) {
+        const reason = explainSmtpError(e);
+        db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
+        db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
+        // 인증 실패·중계 서버 장애는 모든 수신자에게 동일하게 실패하므로 캠페인을 중단하고 남은 건은 대기 상태로 둠
+        if (/인증 실패(535)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay))) {
+          if (!aborted) db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(reason.slice(0, 500), cid);
+          aborted = true;
+          return;
+        }
+      }
+      if (SMTP.interval > 0) await sleep(SMTP.interval);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(SMTP.concurrency, queue.length) }, lane));
+  if (!aborted) db.prepare("UPDATE campaigns SET status = 'done', finished_at = datetime('now','localtime') WHERE id = ?").run(cid);
   running.delete(cid);
 }
 
