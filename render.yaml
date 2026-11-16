@@ -1,64 +1,85 @@
-# Render Blueprint - 위플랫폼 영업 자동화
+# Render Blueprint - 위플랫폼 메일 자동화 (sendmail.weplatform.kr)
 # Render 대시보드 > New > Blueprint 에서 이 저장소를 선택하면 아래 설정으로 서비스가 생성됩니다.
+# 기존 사이트(weplatform-sales)와는 별도 서비스로 만들고, 데이터는 관리 › 백업 JSON → 복원으로 옮깁니다.
 services:
   - type: web
-    name: weplatform-sales
+    name: weplatform-sendmail
     runtime: node
     region: singapore
     plan: free               # free: 15분 미접속 시 절전. 재시작·재배포 때 디스크가 비워지므로
                              #       DB·업로드 파일은 Cloudflare 보관소(DATA_STORE_KEY)에 자동 저장하고 켜질 때 되살린다
-                             # 주의: free 플랜은 외부 SMTP 포트(25·465·587)가 차단됨 → MAIL_RELAY_URL/MAIL_RELAY_SECRET(Cloudflare Worker 중계)로 발송
+                             # 발송은 Brevo·Resend HTTPS API로 직접 나가므로 SMTP 포트 차단·중계 서버와 무관하다
                              # 항상 켜두려면 plan: starter 로 바꾸고 아래 disk 블록의 주석을 해제하세요 (결제 카드 필요)
     # disk:
-    #   name: weplatform-data
+    #   name: weplatform-sendmail-data
     #   mountPath: /var/data
     #   sizeGB: 1
     buildCommand: npm ci
     startCommand: node server.js
     healthCheckPath: /healthz
     autoDeploy: true
+    # 커스텀 도메인: 서비스 생성 뒤 Settings › Custom Domains 에 sendmail.weplatform.kr 를 추가하고,
+    #   카페24 DNS 에 CNAME  sendmail → weplatform-sendmail.onrender.com  을 넣는다 (인증서는 Render가 자동 발급).
     envVars:
       - key: TZ
-        value: Asia/Seoul        # 발송·수신 시각을 한국 시간으로 기록
+        value: Asia/Seoul        # 발송·수신 시각과 "오늘 한도" 기준을 한국 시간으로
       - key: NODE_VERSION
         value: "26"
       - key: DATA_DIR
         value: ./data          # starter + disk 사용 시 /var/data 로 변경
       - key: SESSION_SECRET
-        generateValue: true
+        generateValue: true    # 로그인 세션 + 자료 링크·수신거부 링크 서명에 사용 (바꾸면 기존 링크가 무효)
       - key: ADMIN_ID
         value: weplatform01
       - key: ADMIN_PASSWORD
         sync: false          # 대시보드에서 직접 입력
-      # ---- 발신·수신 계정: Gmail 계정 하나 (smtp.gmail.com 발송, imap.gmail.com 수신) ----
-      # MAIL_PROVIDER(hiworks | gmail)는 관리 > API 관리의 "사용할 메일 계정"에서 고른다. (하이웍스를 다시 쓰려면 그 화면에서 SMTP_USER / SMTP_PASS를 입력)
+      - key: PUBLIC_URL
+        value: https://sendmail.weplatform.kr   # 메일 속 자료 링크·수신거부 링크의 주소
+      # ---- 1. 발송: Brevo(하루 300) → Resend(하루 100) → 초과분은 다음 날 MAIL_SCHEDULE_HOUR 시 ----
       - key: MAIL_PROVIDER
+        value: api
+      - key: BREVO_API_KEY
+        sync: false          # Brevo › SMTP & API › API Keys — 대시보드에서 직접 입력
+      - key: BREVO_DAILY_LIMIT
+        value: "300"
+      - key: RESEND_API_KEY
+        sync: false          # Resend › API Keys — 대시보드에서 직접 입력
+      - key: RESEND_DAILY_LIMIT
+        value: "100"
+      - key: MAIL_SCHEDULE_HOUR
+        value: "9"
+      - key: MAIL_FROM
+        value: contact@weplatform.kr     # 도메인 인증(SPF·DKIM·DMARC)이 끝난 주소
+      - key: MAIL_FROM_NAME
+        value: 위플랫폼
+      - key: MAIL_REPLY_TO
+        value: contact@weplatform.kr     # 답장은 하이웍스 → Gmail(weplatform0@gmail.com)로 전달해 둔다
+      - key: MAIL_FOOTER
+        value: 위플랫폼 (Weplatform) · contact@weplatform.kr · https://weplatform.net
+      # ---- 2. 수신: Gmail IMAP (회신·반송·문의 읽기). 발송 경로를 gmail 로 바꾸면 비상용 SMTP 발송에도 사용 ----
+      - key: INBOX_PROVIDER
         value: gmail
       - key: GMAIL_USER
         value: weplatform0@gmail.com
       - key: GMAIL_APP_PASSWORD
         sync: false          # Gmail 16자리 앱 비밀번호 — 대시보드에서 직접 입력
-      - key: MAIL_FROM
-        value: contact@weplatform.kr     # 보낸 사람 주소 (Gmail에 "다른 주소에서 메일 보내기"로 등록돼 있지 않으면 Gmail이 계정 주소로 바꿔 보냄)
-      - key: MAIL_REPLY_TO
-        value: contact@weplatform.kr     # 회신 받을 주소
-      - key: MAIL_FROM_NAME
-        value: 위플랫폼
-      - key: MAIL_CONCURRENCY
-        value: "8"             # 동시 접속 수 (접속 한 번으로 여러 통을 이어서 보냄)
-      - key: MAIL_SEND_INTERVAL_MS
-        value: "200"           # 중계 서버 없이 직접 접속할 때만 쓰는 발송 간격(ms)
+      - key: INBOX_POLL_MINUTES
+        value: "5"
+      # ---- 3. 웹훅: Brevo·Resend 가 반송·스팸 신고를 알려 주는 주소의 ?token= 값 (관리 › API 관리에서 주소 확인) ----
+      - key: WEBHOOK_TOKEN
+        generateValue: true
+      # ---- 데이터 보관: Cloudflare Worker 의 D1 보관소에 DB 스냅샷·업로드 파일을 자동 저장 ----
+      - key: DATA_STORE_KEY
+        value: weplatform-sendmail     # 기존 사이트(weplatform-prod)와 다른 이름으로 분리 보관
+      - key: DATA_STORE_URL
+        value: https://weplatform-mail-relay.tonibae1004.workers.dev
+      - key: DATA_STORE_SECRET
+        sync: false          # Worker 의 RELAY_SECRET 과 동일 — 대시보드에서 직접 입력
+      # ---- DB 수집·시트 동기화 ----
       - key: BLOCKED_SHEET_CSV
         value: https://docs.google.com/spreadsheets/d/1HiPS_shPYzOQsdku3aeCy4DJDQwFNHgNkHyZdU12xy8/export?format=csv&gid=1264666892
       - key: ADVERTISER_SHEET_CSV
         value: https://docs.google.com/spreadsheets/d/1IXDtknQCj5jTI-w-KXAERbc4IovvvmHdZkQqEflrYkg/export?format=csv&gid=1256917528
-      - key: MAIL_RELAY_URL
-        value: https://weplatform-mail-relay.tonibae1004.workers.dev
-      - key: MAIL_RELAY_SECRET
-        sync: false
-      # ---- 데이터 보관: 같은 Worker의 D1 보관소에 DB 스냅샷·업로드 파일을 자동 저장 (주소·비밀키는 위 중계 서버 값을 함께 사용) ----
-      - key: DATA_STORE_KEY
-        value: weplatform-prod
       - key: NAVER_CLIENT_ID
         value: ZShEASHiyQbq9rfvCGKa
       - key: NAVER_CLIENT_SECRET

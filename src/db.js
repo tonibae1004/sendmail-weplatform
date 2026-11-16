@@ -140,6 +140,28 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 `);
 
+// ---------- 스키마 보강 (기존 DB · 예전 사이트 백업을 복원한 DB에도 안전하게 적용) ----------
+function addColumn(table, col, def) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+}
+addColumn('companies', 'contact_name', "TEXT DEFAULT ''");
+addColumn('sends', 'contact_name', "TEXT DEFAULT ''");
+addColumn('sends', 'message_id', "TEXT DEFAULT ''");           // 발송한 메일의 Message-ID (회신의 In-Reply-To와 맞춰 보는 용도)
+addColumn('sends', 'provider', "TEXT DEFAULT ''");             // brevo | resend | gmail | hiworks
+addColumn('sends', 'provider_id', "TEXT DEFAULT ''");          // 발송사가 돌려준 메시지 ID (웹훅 매칭용)
+addColumn('sends', 'accepted', 'INTEGER DEFAULT 0');           // 발송사가 접수한 건(일일 한도 집계용)
+addColumn('sends', 'scheduled_at', 'TEXT');                    // 한도 초과로 예약된 발송 시각
+addColumn('sends', 'delivered_at', 'TEXT');                    // 웹훅: 전달 완료
+addColumn('sends', 'opened_at', 'TEXT');                       // 자료 링크 첫 열람
+addColumn('sends', 'doc_opens', 'INTEGER DEFAULT 0');          // 자료 링크 열람 횟수
+addColumn('sends', 'unsubscribed_at', 'TEXT');                 // 수신거부 링크 클릭
+addColumn('campaigns', 'ad_mark', 'INTEGER DEFAULT 0');        // 제목에 (광고) 표기
+addColumn('campaigns', 'scheduled_at', 'TEXT');                // 남은 예약 건의 발송 시각
+db.exec('CREATE INDEX IF NOT EXISTS idx_sends_message_id ON sends(message_id)');
+db.exec('CREATE INDEX IF NOT EXISTS idx_sends_provider_id ON sends(provider_id)');
+db.exec('CREATE INDEX IF NOT EXISTS idx_sends_status ON sends(status)');
+
 // ---------- 공통 유틸 ----------
 function normalizeDomain(url) {
   if (!url) return '';
@@ -206,4 +228,4 @@ function isBlocked(sets, { name, website, email }) {
   return null;
 }
 
-module.exports = { db, DATA_DIR, UPLOAD_DIR, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, getConfig, deleteSetting, blockedSets, isBlocked };
+module.exports = { db, DATA_DIR, UPLOAD_DIR, addColumn, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, getConfig, deleteSetting, blockedSets, isBlocked };

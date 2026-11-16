@@ -1,7 +1,7 @@
 {
-  "name": "weplatform-sales-automation",
+  "name": "weplatform-sendmail",
   "version": "1.0.0",
-  "description": "위플랫폼 사내 영업 자동화 - 광고주 DB 수집 및 메일 발송 자동화",
+  "description": "위플랫폼 메일 자동화 - Brevo+Resend API 발송, 업체 DB 수집, 회신 관리 (sendmail.weplatform.kr)",
   "private": true,
   "main": "server.js",
   "scripts": {

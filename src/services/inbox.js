@@ -26,28 +26,31 @@ CREATE TABLE IF NOT EXISTS inbox_seen (uidl TEXT PRIMARY KEY);
 const FIRST_RUN = 100;        // 최초 연결 시 최근 N통만 확인
 const MAX_PER_RUN = 200;
 
-// 수신 설정: 발송과 같은 계정의 받은편지함.
-//  - 하이웍스: pop3s.hiworks.com:995 (POP3, 해외 서버에서는 중계 Worker 경유)
-//  - Gmail:    imap.gmail.com:993 (IMAP, 직접 접속)
+// 수신 설정: 발송 경로(Brevo·Resend)와 별개로, 회신이 모이는 받은편지함을 읽는다.
+//  - Gmail(기본): imap.gmail.com:993 (IMAP, 직접 접속). 하이웍스 contact@ → 이 Gmail로 자동 전달해 두면 회신이 여기 모인다.
+//  - 하이웍스:     pop3s.hiworks.com:995 (POP3, 해외 서버에서는 중계 Worker 경유) — 보류
 function receiveConfig() {
-  const smtp = require('./mailer').smtpConfig();
-  const gmail = smtp.provider === 'gmail';
-  const user = gmail ? smtp.user : (getConfig('POP3_USER') || getConfig('SMTP_USER'));
-  const pass = gmail ? smtp.pass : (getConfig('POP3_PASS') || getConfig('SMTP_PASS'));
+  const mc = require('./mailer').mailConfig();
+  const p = String(getConfig('INBOX_PROVIDER') || '').trim().toLowerCase();
+  const provider = p === 'hiworks' ? 'hiworks' : 'gmail';
+  const gmail = provider === 'gmail';
+  const user = gmail ? getConfig('GMAIL_USER') : (getConfig('POP3_USER') || getConfig('SMTP_USER'));
+  const pass = gmail ? getConfig('GMAIL_APP_PASSWORD').replace(/\s+/g, '') : (getConfig('POP3_PASS') || getConfig('SMTP_PASS'));
   const poll = getConfig('INBOX_POLL_MINUTES') || getConfig('POP3_POLL_MINUTES');
   return {
-    provider: smtp.provider,
+    provider,
     host: gmail ? 'imap.gmail.com' : (getConfig('POP3_HOST') || 'pop3s.hiworks.com'),
     port: gmail ? 993 : Number(getConfig('POP3_PORT') || 995),
     user, pass,
-    from: smtp.from,
+    from: mc.from,
+    replyTo: mc.replyTo,
     pollMinutes: poll === '' ? 5 : Number(poll),
     // 회신·반송·문의가 아닌 일반 메일도 수신함에 기록할지 (기본: 기록하지 않음)
     storeAll: String(getConfig('INBOX_STORE_ALL')).trim().toLowerCase() === 'true',
     configured: !!(user && pass),
-    // 하이웍스 수신은 발송과 같은 중계 서버를 사용 (설정되어 있으면 Worker 경유)
-    relayUrl: smtp.relayUrl,
-    relaySecret: smtp.relaySecret,
+    // 하이웍스 수신은 중계 서버(서울 Worker)를 거친다 (설정되어 있으면)
+    relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
+    relaySecret: getConfig('MAIL_RELAY_SECRET'),
   };
 }
 
@@ -211,17 +214,18 @@ function gmailClient(cfg) {
 }
 
 const notConfiguredMessage = (cfg) => cfg.provider === 'hiworks'
-  ? '하이웍스 계정이 설정되지 않았습니다. 관리 > API 관리에서 하이웍스 로그인 아이디와 비밀번호를 등록해 주세요.'
-  : 'Gmail 계정이 설정되지 않았습니다. 관리 > API 관리에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.';
+  ? '하이웍스 수신 계정이 설정되지 않았습니다. 관리 > API 관리에서 하이웍스 로그인 아이디와 비밀번호를 등록해 주세요.'
+  : '수신용 Gmail 계정이 설정되지 않았습니다. 관리 > API 관리에서 Gmail 계정과 16자리 앱 비밀번호를 등록해 주세요.';
 
-// 처리 옵션: 우리 주소(로그인 계정·공식 발송 주소)와 문의 수신 주소
+// 처리 옵션: 우리 주소(수신 계정·공식 발송 주소·회신 주소)와 문의 수신 주소
 function processOptions(cfg) {
   const own = normalizeEmail(cfg.user);
   const publicAddr = normalizeEmail(cfg.from || cfg.user);
+  const also = Array.from(new Set([publicAddr, normalizeEmail(cfg.replyTo)].filter((a) => a && a !== own)));
   return {
     own,
     opts: {
-      alsoOwn: publicAddr && publicAddr !== own ? [publicAddr] : [],
+      alsoOwn: also,
       inquiryTo: publicAddr || own,
       // 기본: 발송한 업체의 회신·반송과 공식 주소로 온 문의만 기록. "기타 메일도 기록"을 켠 경우에만 나머지 메일을 남긴다
       repliesOnly: !cfg.storeAll,

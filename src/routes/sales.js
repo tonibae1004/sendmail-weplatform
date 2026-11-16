@@ -329,7 +329,7 @@ router.get('/sales/templates', (req, res) => {
   for (const r of db.prepare('SELECT key, subject, body FROM mail_templates').all()) custom[r.key] = r;
   res.json({
     templates: TEMPLATES.map((t) => ({
-      key: t.key, name: t.name, industries: t.industries,
+      key: t.key, name: t.name, industries: t.industries, draft: !!t.draft,
       subject: (custom[t.key] && custom[t.key].subject) || t.subject,
       body: (custom[t.key] && custom[t.key].body) || t.body,
       custom: !!custom[t.key],

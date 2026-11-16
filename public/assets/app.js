@@ -1,4 +1,4 @@
-/* 위플랫폼 영업 자동화 - 프론트엔드 SPA */
+/* 위플랫폼 메일 자동화 - 프론트엔드 SPA */
 (() => {
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
@@ -46,7 +46,7 @@
   const opts = (arr, sel = '', blank = '선택') => `<option value="">${blank}</option>` + arr.map(v => `<option value="${esc(v)}" ${v === sel ? 'selected' : ''}>${esc(v)}</option>`).join('');
   const industryOpts = (sel = '', blank = '업종 선택') => opts(META.industries, sel, blank);
   const tag = (txt, cls = '') => `<span class="tag ${cls}">${esc(txt)}</span>`;
-  const statusTag = (s) => ({ sent: tag('발송완료', 'ok'), failed: tag('실패', 'bad'), skipped: tag('제외', 'warn'), queued: tag('대기', 'info'), sending: tag('발송중', 'info'), done: tag('완료', 'ok'), error: tag('오류', 'bad'), running: tag('수집중', 'info') }[s] || tag(s));
+  const statusTag = (s) => ({ sent: tag('발송완료', 'ok'), failed: tag('실패', 'bad'), skipped: tag('제외', 'warn'), queued: tag('대기', 'info'), scheduled: tag('예약', 'info'), sending: tag('발송중', 'info'), done: tag('완료', 'ok'), error: tag('오류', 'bad'), running: tag('수집중', 'info') }[s] || tag(s));
   const replyTag = (s) => ({ '회신': tag('회신', 'ok'), '관심': tag('관심', 'info'), '미팅': tag('미팅', 'dark'), '거절': tag('거절', 'bad'), '미응답': tag('미응답') }[s] || tag(s));
   const kindName = (k) => (k === 'newsletter' ? '뉴스레터' : '레퍼런스');
   const platformName = (k) => (META.platforms.find(p => p.key === k) || {}).name || k || '-';
@@ -333,7 +333,7 @@
         <div class="tabs"><button class="tab ${kind === 'reference' ? 'active' : ''}" data-k="reference">가망 광고주</button><button class="tab ${kind === 'newsletter' ? 'active' : ''}" data-k="newsletter">뉴스레터 등록</button></div>
         <div class="grid grid-2">
           <div class="card">
-            <div class="card-head"><div><h2>${docName(kind)} 등록</h2><div class="sub">${kind === 'newsletter' ? '업종별 뉴스레터 파일을 등록하면 뉴스레터 발송 시 첨부파일로 선택할 수 있습니다' : '가망 광고주에게 1차 컨택 메일을 보낼 때 첨부할 회사소개서 · 레퍼런스(PPT · PDF)를 업종별로 등록합니다'}</div></div></div>
+            <div class="card-head"><div><h2>${docName(kind)} 등록</h2><div class="sub">${kind === 'newsletter' ? '업종별 뉴스레터 파일을 등록하면 뉴스레터 발송 시 다운로드 링크로 보낼 자료로 선택할 수 있습니다' : '가망 광고주에게 1차 컨택 메일에 다운로드 링크로 넣을 회사소개서 · 레퍼런스(PPT · PDF)를 업종별로 등록합니다'}</div></div></div>
             <form id="docForm">
               <div class="form-row">
                 <label class="field"><span>업종 *</span><select name="industry" required>${industryOpts(fixedIndustry)}</select></label>
@@ -393,22 +393,30 @@
   };
 
   const DEFAULT_BODY = {
-    reference: `안녕하세요, {{업체명}} 담당자님.\n\n디지털 마케팅 에이전시 위플랫폼입니다.\n콘텐츠 기획과 광고 운영을 한 팀에서 진행하며, {{업종}} 업종에서 실제 성과를 낸 레퍼런스를 첨부드립니다.\n\n현재 운영 중인 광고의 무료 진단을 제안드리니, 관심 있으시면 이 메일에 회신 부탁드립니다.\n\n감사합니다.\n위플랫폼 드림\ncontact@weplatform.kr`,
-    newsletter: `안녕하세요, {{업체명}} 담당자님.\n\n위플랫폼이 준비한 {{업종}} 업종 마케팅 뉴스레터를 보내드립니다.\n이번 호에는 2026 온라인 광고 시장 트렌드와 업종별 성과 포인트를 담았습니다.\n\n자세한 내용은 첨부 파일을 확인해 주세요.\n\n감사합니다.\n위플랫폼 드림`,
+    reference: `안녕하세요, {{업체명}} 담당자님.\n\n디지털 마케팅 에이전시 위플랫폼입니다.\n콘텐츠 기획과 광고 운영을 한 팀에서 진행하며, {{업종}} 업종에서 실제 성과를 낸 레퍼런스를 아래 링크로 보내드립니다.\n\n현재 운영 중인 광고의 무료 진단을 제안드리니, 관심 있으시면 이 메일에 회신 부탁드립니다.\n\n아래 링크에서 레퍼런스를 확인해 주세요.\n{자료링크}\n\n감사합니다.\n위플랫폼 드림\ncontact@weplatform.kr`,
+    newsletter: `안녕하세요, {{업체명}} 담당자님.\n\n위플랫폼이 준비한 {{업종}} 업종 마케팅 뉴스레터를 보내드립니다.\n이번 호에는 2026 온라인 광고 시장 트렌드와 업종별 성과 포인트를 담았습니다.\n\n아래 링크에서 이번 호 뉴스레터를 확인해 주세요.\n{자료링크}\n\n감사합니다.\n위플랫폼 드림`,
   };
 
   async function renderCompose(container, kind) {
     const docs = await api(`/documents?kind=${kind}`);
     const isNews = kind === 'newsletter';
+    const isApi = META.smtp.provider === 'api';
+    const quota = isApi ? await api('/mail/quota').catch(() => META.smtp.quota) : null;
+    const providerLine = () => {
+      if (!isApi) return `발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''})${META.smtp.mode === 'relay' ? ' · 중계 서버 경유' : ''}`;
+      if (!quota) return '발송: Brevo + Resend API';
+      const part = (name, p) => p && p.configured ? `${name} ${fmt(p.used)}/${fmt(p.limit)}` : `${name} 미설정`;
+      return `발송: <b>${esc(META.smtp.fromName || '위플랫폼')} &lt;${esc(META.smtp.from || '')}&gt;</b> · 오늘 ${part('Brevo', quota.brevo)} · ${part('Resend', quota.resend)} · 남은 한도 <b>${fmt(quota.remaining)}</b>건${quota.scheduled ? ` · 예약 대기 ${fmt(quota.scheduled)}건` : ''}${quota.dryRun ? ' · <b style="color:var(--warn,#c47a00)">모의 발송 모드</b>' : ''} — 한도를 넘는 분량은 다음 날 ${quota.startHour}시에 자동 발송`;
+    };
     container.innerHTML = `
-      ${!META.smtp.configured ? `<div class="note warn">${META.smtp.provider === 'hiworks' ? '하이웍스' : 'Gmail'} 계정이 설정되지 않았습니다. <a href="#/manage/api">관리 › API 관리</a>에서 메일 계정을 등록해 주세요.</div>` : ''}
+      ${!META.smtp.configured ? `<div class="note warn">발송 계정이 설정되지 않았습니다. <a href="#/manage/api">관리 › API 관리</a>에서 Brevo · Resend API 키(또는 비상용 Gmail 계정)를 등록해 주세요.</div>` : ''}
       <div class="grid grid-2">
         <div>
           <div class="card">
             <div class="card-head"><div><h2>1. ${kindName(kind)} 선택</h2><div class="sub">업종을 고르면 해당 업종의 ${kindName(kind)}가 표시됩니다</div></div></div>
             <div class="form-row">
               <label class="field"><span>업종</span><select id="mIndustry">${industryOpts('', '업종 선택')}</select></label>
-              <label class="field"><span>${kindName(kind)} 파일 (첨부)</span><select id="mDoc"><option value="">첨부 없음</option></select></label>
+              <label class="field"><span>${kindName(kind)} 자료 (다운로드 링크)</span><select id="mDoc"><option value="">자료 없음</option></select><span class="help">파일을 첨부하지 않고 본문의 {자료링크} 자리에 다운로드 링크를 넣습니다. 수신자가 링크를 열면 발송내역에 "열람"으로 표시됩니다.</span></label>
             </div>
           </div>
           <div class="card">
@@ -438,6 +446,7 @@
               <label class="field"><span>발송자 이름</span><input id="mSender" value="위플랫폼" placeholder="예: 위플랫폼 영업팀 홍길동"></label>
               <label class="field"><span>회신 받을 주소 (선택)</span><input id="mReply" placeholder="비워두면 ${esc(META.smtp.replyTo || META.smtp.from || '')}"></label>
             </div>
+            <label class="check mb"><input type="checkbox" id="mAdMark"><span class="lbl">제목 앞에 <b>(광고)</b> 표기 — 광고성 메일 표시가 필요할 때 켭니다. 하단의 발신자 정보 · 수신거부 링크는 항상 자동으로 붙습니다.</span></label>
             <label class="field"><span>제목 *</span><input id="mSubject" value="${isNews ? '[위플랫폼] {{업종}} 업종 마케팅 뉴스레터' : '[위플랫폼] {{업종}} 업종 광고 성과 레퍼런스 및 무료 진단 제안'}"></label>
             <label class="field"><span>본문 *</span><textarea id="mBodyText" style="min-height:260px">${esc(DEFAULT_BODY[kind])}</textarea></label>
             <div class="inline">
@@ -446,12 +455,12 @@
               <span style="flex:1"></span>
               <button class="btn btn-accent" id="mSend">대량 발송 시작</button>
             </div>
-            <div class="small muted mt inline">발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''}) · 여러 통을 동시에 발송 <button class="btn btn-xs" id="mVerify">발송 연결 테스트</button><span id="mVerifyMsg"></span></div>
+            <div class="small muted mt inline">${providerLine()} <button class="btn btn-xs" id="mVerify">발송 연결 테스트</button><span id="mVerifyMsg"></span></div>
           </div>
         </div>
       </div>`;
     const docSel = $('#mDoc', container);
-    const fillDocs = () => { const ind = $('#mIndustry', container).value; const list = docs.filter(d => !ind || d.industry === ind); docSel.innerHTML = '<option value="">첨부 없음</option>' + list.map(d => `<option value="${d.id}">[${esc(d.industry)}] ${esc(d.title)} (${esc(d.filename)})</option>`).join(''); if (list.length) docSel.value = list[0].id; };
+    const fillDocs = () => { const ind = $('#mIndustry', container).value; const list = docs.filter(d => !ind || d.industry === ind); docSel.innerHTML = '<option value="">자료 없음</option>' + list.map(d => `<option value="${d.id}">[${esc(d.industry)}] ${esc(d.title)} (${esc(d.filename)})</option>`).join(''); if (list.length) docSel.value = list[0].id; };
     fillDocs();
 
     // ---- 메일 주소 대량 기입: 업종 DB 자동 입력 + 건수 표시 ----
@@ -501,6 +510,7 @@
       includeCompanies: isNews && $('#mComp', container).checked, includeAdvertisers: isNews && $('#mAdv', container).checked,
       includeConsented: isNews && $('#mConsent', container).checked,
       excludeAdvertisers: !isNews && $('#mExAdv', container).checked, manual: $('#mManual', container).value,
+      adMark: !!($('#mAdMark', container) && $('#mAdMark', container).checked),
       senderName: $('#mSender', container).value, senderEmail: $('#mReply', container).value.trim(), subject: $('#mSubject', container).value, body: $('#mBodyText', container).value,
     });
     const preview = async () => {
@@ -519,14 +529,14 @@
     $('#mPreview', container).onclick = preview;
     $('#mVerify', container).onclick = async () => {
       const msg = $('#mVerifyMsg', container); msg.textContent = '확인 중…'; msg.style.color = '';
-      try { await api('/mail/smtp/verify', { method: 'POST', body: {} }); msg.textContent = '연결·인증 성공'; msg.style.color = 'var(--ok)'; }
+      try { const r = await api('/mail/smtp/verify', { method: 'POST', body: {} }); msg.textContent = r.dryRun ? '모의 발송 모드 (실제로 보내지 않음)' : '연결·인증 성공' + (r.brevo ? ' · Brevo' : '') + (r.resend ? ' · Resend' : '') + (r.warnings && r.warnings.length ? ' · 경고: ' + r.warnings.join(' / ') : ''); msg.style.color = r.warnings && r.warnings.length ? 'var(--warn,#c47a00)' : 'var(--ok)'; }
       catch (e) { msg.textContent = '실패: ' + e.message; msg.style.color = 'var(--bad)'; }
     };
     $('#mTest', container).onclick = async () => {
       const to = $('#mTestTo', container).value.trim(); if (!to) return toast('테스트 수신 주소를 입력해 주세요.', 'bad');
       const p = payload();
       $('#mTest', container).disabled = true;
-      try { await api('/mail/test', { method: 'POST', body: { to, subject: p.subject, body: p.body, documentId: p.documentId, senderName: p.senderName } }); toast('테스트 메일을 보냈습니다.', 'ok'); } catch (e) { toast(e.message, 'bad'); }
+      try { const r = await api('/mail/test', { method: 'POST', body: { to, subject: p.subject, body: p.body, documentId: p.documentId, senderName: p.senderName, adMark: p.adMark } }); toast(`테스트 메일을 보냈습니다.${r.provider ? ' (' + providerName(r.provider) + ')' : ''}`, 'ok'); } catch (e) { toast(e.message, 'bad'); }
       $('#mTest', container).disabled = false;
     };
     $('#mSend', container).onclick = async () => {
@@ -534,9 +544,11 @@
       if (!p.subject.trim()) return toast('제목을 입력해 주세요.', 'bad');
       const r = await preview(); if (!r) return;
       if (!r.ok) return toast('발송 가능한 대상이 없습니다.', 'bad');
-      if (!(await confirmBox(`${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)`))) return;
+      const qn = isApi ? await api('/mail/quota').catch(() => null) : null;
+      const over = qn && qn.limit ? Math.max(0, r.ok - qn.remaining) : 0;
+      if (!(await confirmBox(`${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)${over ? ` — 오늘 남은 한도가 ${fmt(qn.remaining)}건이라 ${fmt(over)}건은 다음 날 ${qn.startHour}시에 자동 발송됩니다.` : ''}`))) return;
       $('#mSend', container).disabled = true;
-      try { const res = await api('/mail/send', { method: 'POST', body: p }); toast(`발송을 시작했습니다. (${fmt(res.total)}건)`, 'ok'); location.hash = '#/mail/history'; }
+      try { const res = await api('/mail/send', { method: 'POST', body: p }); toast(`발송을 시작했습니다. (${fmt(res.total)}건${over ? ` · ${fmt(Math.min(over, res.total))}건은 다음 날 예약` : ''})`, 'ok'); location.hash = '#/mail/history'; }
       catch (e) { toast(e.message, 'bad'); $('#mSend', container).disabled = false; }
     };
   }
@@ -592,8 +604,8 @@
       container.innerHTML = `<div class="card">
         <div class="card-head"><div><h2>발송내역</h2><div class="sub">캠페인을 클릭하면 건별 발송 결과와 회신 상태를 관리할 수 있습니다</div></div>
           <div class="inline"><select class="select" id="hKind" style="width:140px"><option value="">전체</option><option value="reference" ${kind === 'reference' ? 'selected' : ''}>레퍼런스</option><option value="newsletter" ${kind === 'newsletter' ? 'selected' : ''}>뉴스레터</option></select><button class="btn btn-sm" id="hRefresh">새로고침</button></div></div>
-        <div class="table-wrap"><table><thead><tr><th>일시</th><th>구분</th><th>업종</th><th>제목</th><th>첨부</th><th>발송자</th><th class="num">대상</th><th class="num">발송</th><th class="num">실패</th><th class="num">제외</th><th>진행</th><th>상태</th><th></th></tr></thead>
-        <tbody>${list.length ? list.map(c => `<tr style="cursor:pointer" data-open="${c.id}"><td class="small">${dt(c.created_at)}</td><td>${tag(kindName(c.kind), c.kind === 'newsletter' ? 'info' : 'dark')}</td><td>${esc(c.industry || '-')}</td><td><span class="ellipsis" style="max-width:240px">${esc(c.subject)}</span></td><td class="small"><span class="ellipsis" style="max-width:160px">${esc(c.document_title || '-')}</span></td><td class="small">${esc(c.sender_name)}</td><td class="num">${c.total}</td><td class="num">${c.sent}</td><td class="num">${c.failed}</td><td class="num">${c.skipped}</td><td style="width:110px"><div class="progress"><i style="width:${c.total ? (c.sent + c.failed) / c.total * 100 : 100}%"></i></div></td><td>${statusTag(c.status)}${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ''}</td><td class="inline"><a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export" onclick="event.stopPropagation()">엑셀</a><button class="btn btn-xs btn-danger" data-delc="${c.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="13" class="empty">발송 내역이 없습니다.</td></tr>'}</tbody></table></div></div>`;
+        <div class="table-wrap"><table><thead><tr><th>일시</th><th>구분</th><th>업종</th><th>제목</th><th>자료</th><th>발송자</th><th class="num">대상</th><th class="num">발송</th><th class="num">실패</th><th class="num">제외</th><th>진행</th><th>상태</th><th></th></tr></thead>
+        <tbody>${list.length ? list.map(c => `<tr style="cursor:pointer" data-open="${c.id}"><td class="small">${dt(c.created_at)}</td><td>${tag(kindName(c.kind), c.kind === 'newsletter' ? 'info' : 'dark')}</td><td>${esc(c.industry || '-')}</td><td><span class="ellipsis" style="max-width:240px">${esc(c.subject)}</span></td><td class="small"><span class="ellipsis" style="max-width:160px">${esc(c.document_title || '-')}</span></td><td class="small">${esc(c.sender_name)}</td><td class="num">${c.total}</td><td class="num">${c.sent}</td><td class="num">${c.failed}</td><td class="num">${c.skipped}</td><td style="width:110px"><div class="progress"><i style="width:${c.total ? (c.sent + c.failed) / c.total * 100 : 100}%"></i></div></td><td>${statusTag(c.status)}${c.status === 'scheduled' && c.scheduled_at ? `<div class="small muted">${dt(c.scheduled_at)}</div>` : ''}${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ''}</td><td class="inline"><a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export" onclick="event.stopPropagation()">엑셀</a><button class="btn btn-xs btn-danger" data-delc="${c.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="13" class="empty">발송 내역이 없습니다.</td></tr>'}</tbody></table></div></div>`;
       $('#hKind', container).onchange = e => { kind = e.target.value; draw(); };
       $('#hRefresh', container).onclick = draw;
       $$('[data-open]', container).forEach(tr => tr.onclick = () => openCampaign(tr.dataset.open, draw));
@@ -605,20 +617,26 @@
 
   async function openCampaign(id, onChange) {
     const { campaign: c, sends } = await api('/mail/campaigns/' + id);
-    const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 첨부 ${esc(c.document_title || '없음')} · 발송자 ${esc(c.sender_name)}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
-      <div class="stat-line mb"><span>대상 <b>${c.total}</b></span><span style="color:var(--ok)">발송 <b>${c.sent}</b></span><span style="color:var(--bad)">실패 <b>${c.failed}</b></span><span class="muted">제외 ${c.skipped}</span><span>${statusTag(c.status)}</span>
-        <span style="flex:1"></span>${c.failed ? `<button class="btn btn-xs" id="retry">실패 건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
+    const nSched = sends.filter(s => s.status === 'scheduled').length;
+    const nDeliv = sends.filter(s => s.delivered_at).length, nOpen = sends.filter(s => s.doc_opens > 0).length, nUnsub = sends.filter(s => s.unsubscribed_at).length;
+    const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 자료 ${esc(c.document_title || '없음')} · 발송자 ${esc(c.sender_name)}${c.ad_mark ? ' · (광고) 표기' : ''}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
+      <div class="stat-line mb"><span>대상 <b>${c.total}</b></span><span style="color:var(--ok)">발송 <b>${c.sent}</b></span><span style="color:var(--bad)">실패 <b>${c.failed}</b></span><span class="muted">제외 ${c.skipped}</span>${nSched ? `<span style="color:var(--accent-2,#1c8fd1)">예약 <b>${nSched}</b></span>` : ''}<span>${statusTag(c.status)}</span>
+        <span class="muted small" title="발송사 웹훅·자료 링크로 확인된 값">전달확인 ${nDeliv} · 자료열람 ${nOpen}${nUnsub ? ` · 수신거부 ${nUnsub}` : ''}</span>
+        <span style="flex:1"></span>${nSched ? `<button class="btn btn-xs" id="runNow" title="예약된 건을 지금 보냅니다 (오늘 한도가 남아 있어야 실제로 나갑니다)">예약 건 지금 발송</button>` : ''}${c.failed ? `<button class="btn btn-xs" id="retry">실패 건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
       <div class="inline mb"><span class="small muted">선택 항목 회신상태 일괄 변경:</span>${['회신', '관심', '미팅', '거절', '미응답'].map(s => `<button class="btn btn-xs" data-bulk="${s}">${s}</button>`).join('')}</div>
-      <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="sAll"></th><th>업체명</th><th>이메일</th><th>업종</th><th>발송</th><th>회신상태</th><th>메모</th><th title="뉴스레터 수신 동의">뉴스레터</th><th>발송시각</th></tr></thead>
+      <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="sAll"></th><th>업체명</th><th>이메일</th><th>업종</th><th>발송</th><th>발송사</th><th>확인</th><th>회신상태</th><th>메모</th><th title="뉴스레터 수신 동의">뉴스레터</th><th>발송시각</th></tr></thead>
       <tbody>${sends.map(s => `<tr><td><input type="checkbox" class="srow" value="${s.id}" ${s.status !== 'sent' ? 'disabled' : ''}></td><td>${esc(s.company_name || '-')}</td><td class="small">${esc(s.email)}</td><td class="small">${esc(s.industry || '')}</td><td>${statusTag(s.status)}${s.error ? `<div class="small muted" title="${esc(s.error)}">${esc(s.error.slice(0, 40))}</div>` : ''}</td>
+        <td class="small">${s.provider ? providerName(s.provider) : '-'}</td>
+        <td class="small">${s.unsubscribed_at ? tag('수신거부', 'bad') : s.delivered_at ? tag('전달', 'ok') : ''}${s.doc_opens ? ` <span title="자료 링크 열람 ${s.doc_opens}회 · 마지막 ${esc(s.opened_at || '')}">열람 ${s.doc_opens}</span>` : ''}</td>
         <td>${s.status === 'sent' ? `<select class="select btn-xs" data-reply="${s.id}" style="width:auto;padding:4px 6px">${['미응답', '회신', '관심', '미팅', '거절'].map(v => `<option ${v === s.reply_status ? 'selected' : ''}>${v}</option>`).join('')}</select>` : '-'}</td>
-        <td>${s.status === 'sent' ? `<input class="input" data-memo="${s.id}" value="${esc(s.reply_memo || '')}" placeholder="메모" style="padding:4px 6px;width:140px">` : ''}</td><td class="center">${s.status === 'sent' ? `<input type="checkbox" data-consent="${s.id}" ${s.newsletter_consent ? 'checked' : ''} title="뉴스레터 수신 동의">` : ''}</td><td class="small">${dt(s.sent_at)}</td></tr>`).join('')}</tbody></table></div>
+        <td>${s.status === 'sent' ? `<input class="input" data-memo="${s.id}" value="${esc(s.reply_memo || '')}" placeholder="메모" style="padding:4px 6px;width:140px">` : ''}</td><td class="center">${s.status === 'sent' ? `<input type="checkbox" data-consent="${s.id}" ${s.newsletter_consent ? 'checked' : ''} title="뉴스레터 수신 동의">` : ''}</td><td class="small">${s.status === 'scheduled' ? `예약 ${dt(s.scheduled_at)}` : dt(s.sent_at)}</td></tr>`).join('')}</tbody></table></div>
       <div class="small muted mt">회신 상태를 바꾸면 바로 저장되며 대시보드 성과에 반영됩니다.</div>`, { wide: true });
     $$('[data-reply]', m.el).forEach(sel => sel.onchange = async () => { await api('/mail/sends/' + sel.dataset.reply, { method: 'PUT', body: { reply_status: sel.value, reply_memo: $(`[data-memo="${sel.dataset.reply}"]`, m.el).value } }); toast('저장됨', 'ok'); });
     $$('[data-memo]', m.el).forEach(inp => inp.onchange = async () => { await api('/mail/sends/' + inp.dataset.memo, { method: 'PUT', body: { reply_status: $(`[data-reply="${inp.dataset.memo}"]`, m.el).value, reply_memo: inp.value } }); toast('저장됨', 'ok'); });
     $$('[data-consent]', m.el).forEach(cb => cb.onchange = async () => { await api('/sales/sends/' + cb.dataset.consent, { method: 'PUT', body: { newsletter_consent: cb.checked } }); toast(cb.checked ? '뉴스레터 수신 동의로 표시' : '수신 동의 해제', 'ok'); });
     $('#sAll', m.el).onchange = e => $$('.srow:not(:disabled)', m.el).forEach(c => c.checked = e.target.checked);
     $$('[data-bulk]', m.el).forEach(b => b.onclick = async () => { const ids = $$('.srow:checked', m.el).map(c => Number(c.value)); if (!ids.length) return toast('항목을 선택해 주세요.', 'bad'); await api('/mail/sends/bulk-status', { method: 'POST', body: { ids, reply_status: b.dataset.bulk } }); toast(`${ids.length}건 변경`, 'ok'); m.close(); openCampaign(id, onChange); });
+    const rn = $('#runNow', m.el); if (rn) rn.onclick = async () => { await api(`/mail/campaigns/${id}/run-now`, { method: 'POST' }); toast('예약 건 발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
     const r = $('#retry', m.el); if (r) r.onclick = async () => { await api(`/mail/campaigns/${id}/retry`, { method: 'POST' }); toast('재발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
   }
 
@@ -811,10 +829,19 @@
   }
 
   // ---------- 초기화 ----------
+  const PROVIDER_NAMES = { brevo: 'Brevo', resend: 'Resend', gmail: 'Gmail', hiworks: '하이웍스', api: 'Brevo + Resend' };
+  const providerName = (p) => PROVIDER_NAMES[p] || p || '';
   function refreshPill() {
     const pill = $('#smtpPill');
-    const name = META.smtp.provider === 'hiworks' ? '하이웍스' : 'Gmail';
-    pill.textContent = META.smtp.configured ? `${name} ${META.smtp.user}${META.smtp.mode === 'relay' ? ' · 중계' : ''}` : '메일 계정 미설정';
+    const s = META.smtp;
+    if (s.provider === 'api') {
+      const q = s.quota || {};
+      const names = [q.brevo && q.brevo.configured ? 'Brevo' : '', q.resend && q.resend.configured ? 'Resend' : ''].filter(Boolean).join('+') || 'Brevo+Resend';
+      pill.textContent = s.configured ? `${names} · 오늘 ${fmt(q.used || 0)}/${fmt(q.limit || 0)}${q.scheduled ? ` · 예약 ${fmt(q.scheduled)}` : ''}${q.dryRun ? ' · 모의' : ''}` : '발송 API 키 미설정';
+    } else {
+      const name = s.provider === 'hiworks' ? '하이웍스' : 'Gmail';
+      pill.textContent = s.configured ? `${name} ${s.user}${s.mode === 'relay' ? ' · 중계' : ''}` : '메일 계정 미설정';
+    }
     pill.classList.remove('ok', 'bad');
     pill.classList.add(META.smtp.configured ? 'ok' : 'bad');
     refreshStorePill();
@@ -843,7 +870,7 @@
   if (typeof window.WP_EXT === 'function') {
     window.WP_EXT({
       $, $$, esc, fmt, pct, dt, api, toast, modal, confirmBox, tag, opts, industryOpts, statusTag, replyTag, platformName, routes, ext: EXT,
-      meta: () => META, setMeta: (m) => { META = m; }, refreshPill,
+      meta: () => META, setMeta: (m) => { META = m; }, refreshPill, providerName,
       openCampaign: (id, cb) => openCampaign(id, cb),
     });
   }

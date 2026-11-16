@@ -2,22 +2,16 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "weplatform-sales",
+      "name": "sendmail-weplatform",
       "runtimeExecutable": "node",
       "runtimeArgs": ["server.js"],
       "port": 3000
     },
     {
-      "name": "weplatform-demo",
+      "name": "sendmail-demo",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["-e", "process.env.PORT='3100';process.env.DATA_DIR=require('path').join(require('os').tmpdir(),'wp-demo');process.env.POP3_POLL_MINUTES='0';process.env.MAIL_RELAY_URL='';require('./server.js')"],
-      "port": 3100
-    },
-    {
-      "name": "weplatform-store-test",
-      "runtimeExecutable": "node",
-      "runtimeArgs": ["-e", "const fs=require('fs'),p=require('path');process.env.PORT='3101';process.env.DATA_DIR=p.join(require('os').tmpdir(),'wp-store-test-'+Date.now());process.env.INBOX_POLL_MINUTES='0';process.env.MAIL_RELAY_URL='';process.env.DATA_STORE_URL='http://127.0.0.1:8787';process.env.DATA_STORE_KEY='ui-test';process.env.DATA_STORE_SECRET=(fs.readFileSync('relay/.dev.vars','utf8').match(/^RELAY_SECRET=(.*)$/m)||[])[1].trim();require('./server.js')"],
-      "port": 3101
+      "runtimeArgs": ["-e", "process.env.PORT='3200';process.env.DATA_DIR=require('path').join(require('os').tmpdir(),'wp-sendmail-demo');process.env.INBOX_POLL_MINUTES='0';process.env.MAIL_RELAY_URL='';process.env.DATA_STORE_KEY='';process.env.MAIL_DRY_RUN='true';process.env.MAIL_PROVIDER='api';process.env.PUBLIC_URL='http://localhost:3200';process.env.ADMIN_ID='demo';process.env.ADMIN_PASSWORD='demo1234';process.env.BREVO_DAILY_LIMIT='300';process.env.RESEND_DAILY_LIMIT='100';require('./server.js')"],
+      "port": 3200
     }
   ]
 }

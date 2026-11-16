@@ -259,3 +259,9 @@ table.sdb th.pf { font-size: 11.5px; }
 details.shold > summary { cursor: pointer; list-style: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 details.shold > summary::before { content: '▸'; color: var(--muted); }
 details.shold[open] > summary::before { content: '▾'; }
+
+/* 대시보드 오늘 발송 한도 막대 (밝은 카드용) */
+.qbar-line { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted, #667085); margin-bottom: 6px; }
+.qbar { height: 8px; background: #e9ecf2; border-radius: 4px; overflow: hidden; }
+.qbar i { display: block; height: 100%; background: var(--accent-ink, #1c8fd1); border-radius: 4px; }
+.check > span.lbl { display: inline; }

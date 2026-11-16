@@ -1,66 +1,366 @@
-// 메일 발송 (nodemailer) — 하이웍스(smtps.hiworks.com) 또는 Gmail 중 MAIL_PROVIDER로 고른 계정 하나로 발신·수신한다
+// 메일 발송
+//   기본(api)  : Brevo API(주, 300통/일) → Resend API(보조, 100통/일) 순서로 배정하고, 한도를 넘는 건은 다음 발송 시각으로 예약한다.
+//                HTTPS 호출이므로 Render 무료 플랜에서도 중계 서버 없이 바로 나간다. 첨부는 붙이지 않고 다운로드 링크를 넣는다.
+//   보조(gmail) : Gmail SMTP(앱 비밀번호). 보낸 사람이 Gmail 주소로 바뀌므로 비상용. Render에서는 중계 Worker 필요.
+//   보류(hiworks): 하이웍스 SMTP. 정보만 보관하고 쓰지 않는다.
 const nodemailer = require('nodemailer');
-const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
-const { db, UPLOAD_DIR, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
+const { db, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
+const P = require('./providers');
 
-// 사용할 메일 계정: MAIL_PROVIDER(hiworks | gmail)로 직접 고른다. 지정하지 않으면 Gmail 계정이 등록돼 있을 때 gmail, 아니면 hiworks.
-// (예전 하이웍스 환경변수가 남아 있어도 의도하지 않게 하이웍스로 바뀌지 않도록, 자동으로 하이웍스를 고르지는 않는다)
+// ---------------------------------------------------------------------------
+// 설정
+// ---------------------------------------------------------------------------
+// 발송 경로: api(Brevo+Resend) | gmail | hiworks. 지정하지 않으면 API 키가 있을 때 api, 아니면 Gmail 계정이 있을 때 gmail.
 function mailProvider() {
   const p = String(getConfig('MAIL_PROVIDER') || '').trim().toLowerCase();
+  if (['api', 'brevo', 'resend'].includes(p)) return 'api';
   if (p === 'gmail' || p === 'hiworks') return p;
-  return getConfig('GMAIL_USER') ? 'gmail' : 'hiworks';
+  const c = P.providerConfig();
+  if (c.brevo.key || c.resend.key || c.dryRun) return 'api';
+  return getConfig('GMAIL_USER') ? 'gmail' : 'api';
 }
 
-// 메일 설정: 관리 > API 관리(DB) 우선, 없으면 환경변수
-function smtpConfig() {
+function publicUrl() {
+  const v = String(getConfig('PUBLIC_URL') || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  return v || `http://localhost:${process.env.PORT || 3000}`;
+}
+
+// 보낸 사람·회신 주소 (모든 경로 공통)
+function mailConfig() {
   const provider = mailProvider();
-  const gmail = provider === 'gmail';
-  const user = gmail ? getConfig('GMAIL_USER') : getConfig('SMTP_USER');
-  // 보낸 사람 주소: 지정하지 않으면 로그인 계정 주소. (Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보낸다)
-  const from = getConfig('MAIL_FROM') || user;
+  const gmailUser = getConfig('GMAIL_USER');
+  const from = getConfig('MAIL_FROM') || (provider === 'gmail' ? gmailUser : (provider === 'hiworks' ? getConfig('SMTP_USER') : '')) || 'contact@weplatform.kr';
   return {
     provider,
+    from,
+    fromName: getConfig('MAIL_FROM_NAME') || '위플랫폼',
+    replyTo: getConfig('MAIL_REPLY_TO') || from,
+    publicUrl: publicUrl(),
+    footer: getConfig('MAIL_FOOTER') || '위플랫폼 (Weplatform) · contact@weplatform.kr · https://weplatform.net',
+  };
+}
+
+// SMTP 경로(gmail · hiworks) 설정 — 관리 > API 관리(DB) 우선, 없으면 환경변수
+function smtpConfig() {
+  const provider = mailProvider();
+  const gmail = provider !== 'hiworks';
+  const user = gmail ? getConfig('GMAIL_USER') : getConfig('SMTP_USER');
+  const mc = mailConfig();
+  return {
+    provider: gmail ? 'gmail' : 'hiworks',
     host: gmail ? 'smtp.gmail.com' : (getConfig('SMTP_HOST') || 'smtps.hiworks.com'),
     port: gmail ? 465 : Number(getConfig('SMTP_PORT') || 465),
     secure: gmail ? true : String(getConfig('SMTP_SECURE') || 'true') === 'true',
     user,
-    // Gmail 앱 비밀번호는 "abcd efgh ijkl mnop"처럼 띄어 써도 되도록 공백 제거
     pass: gmail ? getConfig('GMAIL_APP_PASSWORD').replace(/\s+/g, '') : getConfig('SMTP_PASS'),
-    fromName: getConfig('MAIL_FROM_NAME') || '위플랫폼',
-    from,
-    // 회신 받을 주소: 지정값 우선. Gmail은 발송 주소가 다르면 회신이 Gmail 받은편지함으로 오게 한다.
-    // 하이웍스는 공식 주소(contact@)로 온 메일을 같은 계정에서 읽으므로 따로 지정하지 않으면 보낸 사람 주소로 회신받는다.
-    replyTo: getConfig('MAIL_REPLY_TO') || (gmail && user && normalizeEmail(from) !== normalizeEmail(user) ? user : ''),
-    // 발송 간격(ms, 동시 발송 한 줄마다)과 동시 발송 수. 예전 기본값 1500은 느려서 새 기본값으로 취급한다
-    interval: (() => { const v = String(getConfig('MAIL_SEND_INTERVAL_MS')).trim(); return v === '' || v === '1500' || isNaN(Number(v)) ? 200 : Math.max(0, Number(v)); })(),
-    // 하이웍스는 계정당 동시 접속 허용 수가 작을 수 있어 기본을 낮춘다. 예전 기본값 5는 새 기본값으로 취급한다.
-    concurrency: (() => { const v = Number(getConfig('MAIL_CONCURRENCY')); return Math.min(10, Math.max(1, Number.isFinite(v) && v > 0 && v !== 5 ? Math.floor(v) : (gmail ? 8 : 2))); })(),
-    // 중계 서버(Cloudflare Worker) — 설정되어 있으면 SMTP에 직접 접속하지 않고 HTTPS로 넘긴다
+    fromName: mc.fromName,
+    from: gmail ? (user || mc.from) : mc.from,     // Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보내므로 계정 주소를 그대로 쓴다
+    replyTo: mc.replyTo,
+    interval: (() => { const v = String(getConfig('MAIL_SEND_INTERVAL_MS')).trim(); return v === '' || isNaN(Number(v)) ? 200 : Math.max(0, Number(v)); })(),
+    concurrency: (() => { const v = Number(getConfig('MAIL_CONCURRENCY')); return Math.min(10, Math.max(1, Number.isFinite(v) && v > 0 ? Math.floor(v) : (gmail ? 8 : 2))); })(),
     relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
     relaySecret: getConfig('MAIL_RELAY_SECRET'),
   };
 }
 
+// 화면·상태 표시용
+function mailStatus() {
+  const mc = mailConfig();
+  const q = P.quotaStatus();
+  const smtp = smtpConfig();
+  const api = mc.provider === 'api';
+  return {
+    provider: mc.provider,
+    providerName: api ? 'Brevo + Resend' : (mc.provider === 'gmail' ? 'Gmail' : '하이웍스'),
+    from: mc.from, fromName: mc.fromName, replyTo: mc.replyTo, publicUrl: mc.publicUrl,
+    configured: api ? q.configured : !!(smtp.user && smtp.pass),
+    quota: q,
+    // SMTP 경로일 때의 접속 정보 (화면 호환)
+    user: api ? mc.from : smtp.user, host: api ? 'api.brevo.com / api.resend.com' : smtp.host, port: api ? 443 : smtp.port,
+    mode: api ? 'api' : (smtp.relayUrl ? 'relay' : 'direct'), relayUrl: smtp.relayUrl,
+    concurrency: smtp.concurrency, interval: smtp.interval,
+  };
+}
+const smtpStatus = mailStatus;
+
+// ---------------------------------------------------------------------------
+// 링크(자료 다운로드 · 수신거부) 토큰 — 공개 경로 /d/:token, /u/:token 에서 검증
+// ---------------------------------------------------------------------------
+const SECRET = process.env.SESSION_SECRET || 'weplatform-dev-secret';
+const b64u = (s) => Buffer.from(String(s), 'utf8').toString('base64url');
+const sign = (payload) => crypto.createHmac('sha256', SECRET).update(payload).digest('base64url').slice(0, 16);
+function makeToken(kind, parts) { const payload = `${kind}.${parts.join('.')}`; return `${b64u(payload)}.${sign(payload)}`; }
+function readToken(token) {
+  const [body, sig] = String(token || '').split('.');
+  if (!body || !sig) return null;
+  let payload;
+  try { payload = Buffer.from(body, 'base64url').toString('utf8'); } catch { return null; }
+  const expect = sign(payload);
+  if (expect.length !== sig.length || !crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(sig))) return null;
+  const [kind, ...rest] = payload.split('.');
+  return { kind, parts: rest };
+}
+const docLink = (docId, sendId) => `${publicUrl()}/d/${makeToken('d', [docId, sendId || 0])}`;
+const unsubLink = (sendId, email) => `${publicUrl()}/u/${makeToken('u', [sendId || 0, b64u(email || '')])}`;
+
+// ---------------------------------------------------------------------------
+// 본문 만들기
+// ---------------------------------------------------------------------------
+function escapeHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+// {{업체명}} 과 {담당자명} 두 형식 모두 치환. 한 겹 중괄호는 아는 이름일 때만 바꾸고 나머지는 그대로 둔다
+function applyTemplate(text, vars) {
+  return String(text || '').replace(/\{\{\s*([^{}]+?)\s*\}\}|\{\s*([가-힣A-Za-z_]+)\s*\}/g, (m, dbl, single) => {
+    if (dbl !== undefined) return vars[dbl] !== undefined ? vars[dbl] : '';
+    return vars[single] !== undefined ? vars[single] : m;
+  });
+}
+// 수신자별 치환 값
+function mailVars({ company, contact, industry, sender, docUrl, unsubUrl }) {
+  return {
+    '업체명': company || '담당자', '회사명': company || '담당자', '브랜드명': company || '귀사',
+    '담당자명': contact || '담당자', '담당자': contact || '담당자',
+    '업종': industry || '', '발송자': sender || '',
+    '자료링크': docUrl || '', '수신거부링크': unsubUrl || '',
+  };
+}
+const LINK_TOKEN = /\{\{?\s*자료링크\s*\}?\}/;
+// 자료가 선택됐는데 본문에 {자료링크}가 없으면 첨부 안내 문장을 링크 안내로 바꾸거나, 끝에 링크 줄을 붙인다
+function ensureDocLink(body, docTitle) {
+  let b = String(body || '');
+  if (LINK_TOKEN.test(b)) return b;
+  const re = /자세한 내용은 첨부(?:한|된)? ?(회사소개서|자료|레퍼런스|파일)[^\n]*참고해 ?주세요\.?/;
+  if (re.test(b)) return b.replace(re, (m, what) => `아래 링크에서 ${what}를 확인해 주세요.\n{자료링크}`);
+  return b.trimEnd() + `\n\n▶ ${docTitle || '회사소개서'} 보기: {자료링크}`;
+}
+// 자료를 고르지 않았으면 양식에 들어 있는 링크 안내 줄과 {자료링크} 줄을 뺀다 (빈 링크가 나가지 않게)
+function stripDocLink(body) {
+  const lines = String(body || '').split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (LINK_TOKEN.test(l) && l.replace(LINK_TOKEN, '').replace(/[▶:\s]/g, '').replace(/보기|회사소개서|자료|레퍼런스/g, '') === '') {
+      if (out.length && /아래 링크에서 .*확인해 ?주세요/.test(out[out.length - 1])) out.pop();
+      continue;
+    }
+    out.push(l.replace(LINK_TOKEN, ''));
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+const URL_RE = /(https?:\/\/[^\s<>"']+[^\s<>"'.,)])/g;
+function bodyToHtml(body, vars, footerHtml = '') {
+  const t = applyTemplate(body, vars);
+  if (/<\/?[a-z][\s\S]*>/i.test(t)) return t + footerHtml;      // 이미 HTML이면 그대로
+  const html = escapeHtml(t).replace(URL_RE, (u) => `<a href="${u}" style="color:#1a73e8">${u}</a>`);
+  return `<div style="font-family:'Malgun Gothic',Apple SD Gothic Neo,sans-serif;font-size:14px;line-height:1.7;color:#222;white-space:pre-wrap">${html}</div>${footerHtml}`;
+}
+function footerParts(mc, unsubUrl) {
+  const text = `\n\n--\n${mc.footer}\n본 메일은 ${mc.from}에서 발송되었습니다. 수신을 원하지 않으시면 아래 링크를 눌러 주세요.\n${unsubUrl}`;
+  const html = `<div style="margin-top:28px;padding-top:12px;border-top:1px solid #e5e5e5;font-family:'Malgun Gothic',Apple SD Gothic Neo,sans-serif;font-size:11px;line-height:1.7;color:#8a8f94">${escapeHtml(mc.footer).replace(URL_RE, (u) => `<a href="${u}" style="color:#8a8f94">${u}</a>`)}<br>본 메일은 ${escapeHtml(mc.from)}에서 발송되었습니다. 수신을 원하지 않으시면 <a href="${unsubUrl}" style="color:#8a8f94">수신거부</a>를 눌러 주세요.</div>`;
+  return { text, html };
+}
+const AD_MARK = /^\s*\(광고\)/;
+
+// 발송 1건의 제목·본문. s = sends 행, camp = campaigns 행, doc = documents 행(없으면 null)
+function buildContent(camp, s, doc, mc, { test = false } = {}) {
+  const docUrl = doc ? docLink(doc.id, s.id || 0) : '';
+  const unsubUrl = unsubLink(s.id || 0, s.email);
+  const vars = mailVars({ company: s.company_name, contact: s.contact_name, industry: s.industry, sender: camp.sender_name || mc.fromName, docUrl, unsubUrl });
+  let subject = applyTemplate(camp.subject, vars);
+  if (camp.ad_mark && !AD_MARK.test(subject)) subject = '(광고) ' + subject;
+  if (test) subject = '[테스트] ' + subject;
+  const body = doc ? ensureDocLink(camp.body, doc.title) : stripDocLink(camp.body);
+  const foot = footerParts(mc, unsubUrl);
+  return {
+    subject,
+    html: bodyToHtml(body, vars, foot.html),
+    text: applyTemplate(body, vars).replace(/<[^>]+>/g, '') + foot.text,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 캠페인 생성: recipients = [{email, name, company_id, industry, contact_name, website}]
+// ---------------------------------------------------------------------------
+function createCampaign({ kind, industry, document, senderName, senderEmail, subject, body, recipients, excludeAdvertisers, adMark }) {
+  const sets = blockedSets();
+  const advDomains = new Set(), advNames = new Set(), advEmails = new Set();
+  if (excludeAdvertisers) {
+    const { normalizeDomain, splitEmails } = require('../db');
+    for (const a of db.prepare('SELECT name, website, email FROM advertisers').all()) {
+      if (a.name) advNames.add(a.name.replace(/\s+/g, '').toLowerCase());
+      const d = normalizeDomain(a.website); if (d) advDomains.add(d);
+      for (const e of splitEmails(a.email)) advEmails.add(e);
+    }
+  }
+  const seen = new Set();
+  const insertCampaign = db.prepare(`INSERT INTO campaigns(kind, industry, document_id, document_title, sender_name, sender_email, subject, body, total, status, ad_mark)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`);
+  const insertSend = db.prepare(`INSERT INTO sends(campaign_id, company_id, company_name, email, industry, status, error, contact_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+  db.exec('BEGIN');
+  try {
+    const r = insertCampaign.run(kind, industry || '', document ? document.id : null, document ? document.title : '', senderName || '', senderEmail || '', subject, body || '', 0, adMark ? 1 : 0);
+    const cid = Number(r.lastInsertRowid);
+    let total = 0, skipped = 0;
+    for (const rc of recipients) {
+      const email = normalizeEmail(rc.email);
+      if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) continue;
+      if (seen.has(email)) continue;
+      seen.add(email);
+      let reason = isBlocked(sets, { name: rc.name, website: rc.website, email });
+      if (!reason && excludeAdvertisers) {
+        const n = (rc.name || '').replace(/\s+/g, '').toLowerCase();
+        const ed = email.split('@')[1];
+        if ((n && advNames.has(n)) || advEmails.has(email) || (ed && advDomains.has(ed))) reason = '기광고주';
+      }
+      if (reason) { insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'skipped', `제외: ${reason}`, rc.contact_name || ''); skipped++; }
+      else { insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'queued', '', rc.contact_name || ''); total++; }
+    }
+    db.prepare('UPDATE campaigns SET total = ?, skipped = ? WHERE id = ?').run(total, skipped, cid);
+    db.exec('COMMIT');
+    return { id: cid, total, skipped };
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 이미 끝남 */ }
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 발송 실행
+// ---------------------------------------------------------------------------
+const running = new Set();
+const tx = (fn) => { db.exec('BEGIN'); try { fn(); db.exec('COMMIT'); } catch (e) { try { db.exec('ROLLBACK'); } catch { /* noop */ } throw e; } };
+const setCampaignError = (cid, msg) => db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(String(msg).slice(0, 500), cid);
+
+// 발송은 요청과 별개로 돌아가므로, 어떤 오류가 나도 서버가 멈추지 않게 여기서 모두 받는다
+async function runCampaign(cid) {
+  if (running.has(cid)) return;
+  running.add(cid);
+  try {
+    const camp = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(cid);
+    if (!camp) return;
+    const doc = camp.document_id ? db.prepare('SELECT * FROM documents WHERE id = ?').get(camp.document_id) : null;
+    db.prepare("UPDATE campaigns SET status = 'sending', error = '' WHERE id = ?").run(cid);
+    if (mailProvider() === 'api') await runApiCampaign(cid, camp, doc);
+    else await runSmtpCampaign(cid, camp, doc);
+  } catch (e) {
+    console.error('[mailer] 발송 중 예기치 못한 오류:', e);
+    try { setCampaignError(cid, '발송 중 오류: ' + ((e && e.message) || e)); } catch { /* noop */ }
+  } finally { running.delete(cid); }
+}
+
+// 캠페인 마무리: 예약 건이 남았으면 scheduled, 아니면 done
+function finishCampaign(cid) {
+  const left = db.prepare("SELECT COUNT(*) AS n, MIN(scheduled_at) AS next FROM sends WHERE campaign_id = ? AND status = 'scheduled'").get(cid);
+  if (left.n > 0) db.prepare("UPDATE campaigns SET status = 'scheduled', scheduled_at = ?, error = '' WHERE id = ?").run(left.next, cid);
+  else db.prepare("UPDATE campaigns SET status = 'done', scheduled_at = NULL, finished_at = datetime('now','localtime') WHERE id = ?").run(cid);
+}
+
+// ---- Brevo → Resend 배정 후 묶음 API 호출 ----
+async function runApiCampaign(cid, camp, doc) {
+  const mc = mailConfig();
+  const cfg = P.providerConfig();
+  const queue = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
+  if (!queue.length) { finishCampaign(cid); return; }
+  const q = P.quotaStatus();
+  if (!q.configured) { setCampaignError(cid, 'Brevo 또는 Resend API 키가 설정되지 않았습니다. 관리 › API 관리에서 등록해 주세요.'); return; }
+
+  // 오늘 남은 한도만큼 Brevo → Resend 순서로 나누고, 넘치는 건은 예약
+  const plan = { brevo: [], resend: [] };
+  let i = 0;
+  for (; i < queue.length && plan.brevo.length < q.brevo.remaining; i++) plan.brevo.push(queue[i]);
+  for (; i < queue.length && plan.resend.length < q.resend.remaining; i++) plan.resend.push(queue[i]);
+  const overflow = queue.slice(i);
+  if (overflow.length) scheduleSends(overflow, P.nextScheduleTime());
+
+  const from = { name: camp.sender_name || mc.fromName, email: mc.from, replyTo: (camp.sender_email && camp.sender_email !== mc.from ? camp.sender_email : mc.replyTo) || undefined };
+  let fatal = null;
+  for (const provider of ['brevo', 'resend']) {
+    let list = plan[provider];
+    if (!list.length) continue;
+    const chunkSize = provider === 'brevo' ? P.BREVO_CHUNK : P.RESEND_CHUNK;
+    while (list.length && !fatal) {
+      const chunk = list.splice(0, chunkSize);
+      const messages = chunk.map((s) => ({ ...buildContent(camp, s, doc, mc), to: s.email, toName: s.contact_name || s.company_name || undefined, ref: `wp-${s.id}`, tag: camp.kind }));
+      let results;
+      try {
+        results = provider === 'brevo' ? await P.brevoSendBatch(from, messages) : await P.resendSendBatch(from, messages);
+      } catch (e) {
+        const kind = e.kind || 'request';
+        if (kind === 'quota') {
+          // 이 발송사의 오늘 한도가 끝났다: 나머지는 다른 발송사(가능하면)나 예약으로 넘긴다
+          const rest = [...chunk, ...list]; list = [];
+          if (provider === 'brevo' && q.resend.configured) plan.resend.push(...rest); else scheduleSends(rest, P.nextScheduleTime());
+          console.warn(`[mailer] ${P.label(provider)} 한도 초과 → ${rest.length}건 ${provider === 'brevo' && q.resend.configured ? 'Resend로 넘김' : '예약'}`);
+          continue;
+        }
+        if (kind === 'auth' || kind === 'domain' || kind === 'network') {
+          // 모든 수신자에게 같은 이유로 실패한다: 캠페인을 멈추고 이 묶음은 대기 상태로 남긴다
+          fatal = e.message; list = [];
+          continue;
+        }
+        if (kind === 'rate' || kind === 'server') {
+          // 일시 오류: 잠시 뒤 한 번 더
+          await P.sleep(3000);
+          try { results = provider === 'brevo' ? await P.brevoSendBatch(from, messages) : await P.resendSendBatch(from, messages); }
+          catch (e2) { markFailed(cid, chunk, e2.message); continue; }
+        } else { markFailed(cid, chunk, e.message); continue; }
+      }
+      tx(() => {
+        const ok = db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), provider = ?, provider_id = ?, message_id = ?, accepted = 1, error = '' WHERE id = ?");
+        let sent = 0;
+        chunk.forEach((s, k) => {
+          const r = results[k] || { ok: false, error: '응답 없음' };
+          if (r.ok) { ok.run(provider, String(r.id || ''), provider === 'brevo' ? String(r.id || '') : '', s.id); sent++; }
+          else db.prepare("UPDATE sends SET status = 'failed', provider = ?, error = ? WHERE id = ?").run(provider, String(r.error || '발송 실패').slice(0, 500), s.id);
+        });
+        db.prepare('UPDATE campaigns SET sent = sent + ?, failed = failed + ? WHERE id = ?').run(sent, chunk.length - sent, cid);
+      });
+      if (provider === 'resend' && list.length) await P.sleep(600);   // 초당 2요청 제한
+    }
+  }
+  if (fatal) { setCampaignError(cid, fatal); return; }
+  finishCampaign(cid);
+}
+
+function scheduleSends(list, when) {
+  if (!list.length) return;
+  tx(() => { const up = db.prepare("UPDATE sends SET status = 'scheduled', scheduled_at = ?, error = '' WHERE id = ?"); for (const s of list) up.run(when, s.id); });
+}
+function markFailed(cid, list, reason) {
+  tx(() => { for (const s of list) db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(String(reason).slice(0, 500), s.id); db.prepare('UPDATE campaigns SET failed = failed + ? WHERE id = ?').run(list.length, cid); });
+}
+
+// 예약 건 실행: 1분마다 시각이 된 예약 건을 대기로 돌리고 캠페인을 다시 돈다
+function startScheduler() {
+  const tick = () => {
+    try {
+      const due = db.prepare("SELECT DISTINCT campaign_id FROM sends WHERE status = 'scheduled' AND scheduled_at <= datetime('now','localtime')").all().map((r) => r.campaign_id);
+      for (const cid of due) {
+        db.prepare("UPDATE sends SET status = 'queued', scheduled_at = NULL WHERE campaign_id = ? AND status = 'scheduled' AND scheduled_at <= datetime('now','localtime')").run(cid);
+        runCampaign(cid);
+      }
+    } catch (e) { console.error('[mailer] 예약 발송 확인 오류:', e.message); }
+    const t = setTimeout(tick, 60 * 1000); if (t.unref) t.unref();
+  };
+  const first = setTimeout(tick, 15 * 1000); if (first.unref) first.unref();
+}
+
+// ---------------------------------------------------------------------------
+// SMTP 경로 (Gmail 비상용 · 하이웍스 보류) — 직접 접속 또는 중계 Worker 경유
+// ---------------------------------------------------------------------------
 const RELAY_CONNECT_RETRIES = 8;
-// 마지막 중계 서버 호출의 소요 시간 (진단용: /healthz에 표시). 접속·로그인·발송 단계별 시간은 Worker가 알려준다.
 let lastRelayCall = null;
 const lastRelay = () => lastRelayCall;
-
-// 메일을 raw MIME으로만 만들어 주는 nodemailer 빌더 (실제 전송 없음)
 const mimeBuilder = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows' });
 
-// 중계 서버 경유 발송: nodemailer transporter와 같은 모양(sendMail / verify / close)
 function relaySender(SMTP) {
   const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
-  // 연결 단계 실패(Worker가 서울 밖에서 실행된 경우)는 아무것도 전송되지 않은 상태이므로 안전하게 재시도
   async function call(pathname, extraHeaders, body) {
     let lastErr;
     const t0 = Date.now();
-    const note = (attempt, ok, data, err) => {
-      lastRelayCall = { at: new Date().toISOString(), route: pathname, attempts: attempt, ms: Date.now() - t0, ok, timing: (data && data.timing) || null, error: err ? String(err.message || err).slice(0, 160) : '' };
-    };
+    const note = (attempt, ok, data, err) => { lastRelayCall = { at: new Date().toISOString(), route: pathname, attempts: attempt, ms: Date.now() - t0, ok, timing: (data && data.timing) || null, error: err ? String(err.message || err).slice(0, 160) : '' }; };
     for (let attempt = 1; attempt <= RELAY_CONNECT_RETRIES; attempt++) {
       try { const data = await callOnce(pathname, extraHeaders, body); note(attempt, true, data); return data; }
       catch (e) { lastErr = e; if (e.relay !== 'connect') { note(attempt, false, null, e); throw e; } await new Promise((r) => setTimeout(r, 300)); }
@@ -73,19 +373,11 @@ function relaySender(SMTP) {
     try {
       res = await fetch(SMTP.relayUrl + pathname, {
         method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + SMTP.relaySecret,
-          'X-Smtp-Host': SMTP.host, 'X-Smtp-Port': String(SMTP.port),
-          'X-Smtp-User': b64(SMTP.user), 'X-Smtp-Pass': b64(SMTP.pass),
-          ...extraHeaders,
-        },
-        body,
-        signal: AbortSignal.timeout(180000),
+        headers: { Authorization: 'Bearer ' + SMTP.relaySecret, 'X-Smtp-Host': SMTP.host, 'X-Smtp-Port': String(SMTP.port), 'X-Smtp-User': b64(SMTP.user), 'X-Smtp-Pass': b64(SMTP.pass), ...extraHeaders },
+        body, signal: AbortSignal.timeout(180000),
       });
     } catch (e) {
-      const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e.cause && e.cause.message) || e.message));
-      err.relay = 'unreachable';
-      throw err;
+      const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e.cause && e.cause.message) || e.message)); err.relay = 'unreachable'; throw err;
     }
     let data = {};
     try { data = await res.json(); } catch { /* JSON이 아닌 응답 */ }
@@ -99,422 +391,202 @@ function relaySender(SMTP) {
     verify: () => call('/verify', {}, undefined),
     async sendMail(mail) {
       const info = await mimeBuilder.sendMail(mail);
-      // SMTP DATA 규칙: 모든 줄바꿈은 CRLF(7bit 본문에 LF만 남는 경우가 있어 통일),
-      // 줄 맨 앞의 "."은 ".."으로 (dot-stuffing), 끝은 CRLF
       let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
       if (!raw.endsWith('\r\n')) raw += '\r\n';
-      return call('/send', {
-        'Content-Type': 'application/octet-stream',
-        'X-Mail-From': info.envelope.from,
-        'X-Rcpt-To': info.envelope.to.join(','),
-      }, Buffer.from(raw, 'latin1'));
+      return call('/send', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': info.envelope.from, 'X-Rcpt-To': info.envelope.to.join(',') }, Buffer.from(raw, 'latin1'));
     },
-    // 여러 통을 한 번의 접속·로그인으로 보낸다. messages = [{to, pre, post, shared}], shared = 공통 첨부(base64 텍스트) 바이트
-    async sendBatch(from, messages, shared) {
+    async sendBatch(from, messages) {
       const meta = Buffer.from(JSON.stringify({ messages }), 'utf8');
-      const head = Buffer.alloc(4);
-      head.writeUInt32BE(meta.length);
-      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from },
-        Buffer.concat([head, meta, shared || Buffer.alloc(0)]));
+      const head = Buffer.alloc(4); head.writeUInt32BE(meta.length);
+      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, Buffer.concat([head, meta]));
     },
     close() {},
   };
 }
 
-// 첨부는 모든 수신자에게 같으므로 한 번만 base64로 만들어 두고(76자 줄바꿈), 메일마다 새로 인코딩하지 않는다.
-const ATTACH_PLACEHOLDER = Buffer.from('WEPLATFORM-ATTACHMENT-PLACEHOLDER');
-const ATTACH_MARKER = ATTACH_PLACEHOLDER.toString('base64');
-function foldedBase64(buf) {
-  const b64 = buf.toString('base64');
-  const lines = [];
-  for (let i = 0; i < b64.length; i += 76) lines.push(b64.slice(i, i + 76));
-  return Buffer.from(lines.join('\r\n'), 'latin1');
-}
-
-// 메일 하나를 {pre, post}로 만든다. 첨부가 있으면 자리표시자 위치에서 앞뒤로 나누어, 가운데에 공통 첨부를 끼워 넣게 한다.
-// (모든 줄바꿈은 CRLF, 줄 맨 앞의 "."은 ".."으로 — SMTP DATA 규칙)
-async function buildParts(mail, attachmentName) {
-  const withAttachment = !!attachmentName;
-  const info = await mimeBuilder.sendMail(withAttachment
-    ? { ...mail, attachments: [{ filename: attachmentName, content: ATTACH_PLACEHOLDER }] }
-    : { ...mail, attachments: [] });
-  let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
-  if (!withAttachment) {
-    if (!raw.endsWith('\r\n')) raw += '\r\n';
-    return { pre: raw, post: '', shared: false };
-  }
-  const at = raw.indexOf(ATTACH_MARKER);
-  if (at < 0) throw new Error('메일 첨부 위치를 찾지 못했습니다.');
-  return { pre: raw.slice(0, at), post: raw.slice(at + ATTACH_MARKER.length), shared: true };
-}
-
-let transporter = null;
-let transporterKey = '';
+let transporter = null, transporterKey = '';
 function getTransporter() {
   const SMTP = smtpConfig();
-  if (!SMTP.user || !SMTP.pass) throw new Error(SMTP.provider === 'hiworks' ? '하이웍스 계정이 설정되지 않았습니다. 관리 > API 관리에서 하이웍스 로그인 아이디와 비밀번호를 등록해 주세요.' : 'Gmail 계정이 설정되지 않았습니다. 관리 > API 관리에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.');
+  if (!SMTP.user || !SMTP.pass) throw new Error(SMTP.provider === 'hiworks' ? '하이웍스 계정이 설정되지 않았습니다. 관리 › API 관리에서 로그인 아이디와 비밀번호를 등록해 주세요.' : 'Gmail 계정이 설정되지 않았습니다. 관리 › API 관리에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.');
   if (SMTP.relayUrl) {
-    if (!SMTP.relaySecret) throw new Error('중계 서버 주소는 있지만 중계 비밀키(MAIL_RELAY_SECRET)가 없습니다. 관리 > API 관리에서 등록해 주세요.');
+    if (!SMTP.relaySecret) throw new Error('중계 서버 주소는 있지만 중계 비밀키(MAIL_RELAY_SECRET)가 없습니다.');
     return relaySender(SMTP);
   }
   const key = JSON.stringify([SMTP.host, SMTP.port, SMTP.secure, SMTP.user, SMTP.pass, SMTP.concurrency]);
   if (!transporter || key !== transporterKey) {
     if (transporter) { try { transporter.close(); } catch { /* noop */ } }
     transporterKey = key;
-    transporter = nodemailer.createTransport({
-      host: SMTP.host, port: SMTP.port, secure: SMTP.secure,
-      auth: { user: SMTP.user, pass: SMTP.pass },
-      pool: true, maxConnections: SMTP.concurrency, maxMessages: 50,
-      connectionTimeout: 20000, greetingTimeout: 20000, socketTimeout: 60000,
-    });
+    transporter = nodemailer.createTransport({ host: SMTP.host, port: SMTP.port, secure: SMTP.secure, auth: { user: SMTP.user, pass: SMTP.pass }, pool: true, maxConnections: SMTP.concurrency, maxMessages: 50, connectionTimeout: 20000, greetingTimeout: 20000, socketTimeout: 60000 });
   }
   return transporter;
 }
 
-function smtpStatus() {
-  const SMTP = smtpConfig();
-  return {
-    provider: SMTP.provider, replyTo: SMTP.replyTo,
-    host: SMTP.host, port: SMTP.port, secure: SMTP.secure, user: SMTP.user, from: SMTP.from, interval: SMTP.interval, concurrency: SMTP.concurrency,
-    configured: !!(SMTP.user && SMTP.pass),
-    mode: SMTP.relayUrl ? 'relay' : 'direct', relayUrl: SMTP.relayUrl,
-  };
-}
-
-// SMTP 오류를 담당자가 조치할 수 있는 문구로 변환
 function explainSmtpError(e) {
   const msg = String((e && e.message) || e);
   const code = e && (e.responseCode || e.code);
-  const viaRelay = !!(e && e.relay);
-  if (e && e.relay === 'unreachable') {
-    return msg + ' — 관리 > API 관리의 중계 서버 주소(MAIL_RELAY_URL)가 Cloudflare에 배포된 주소와 같은지 확인해 주세요.';
+  if (e && e.relay === 'unreachable') return msg + ' — 관리 › API 관리의 중계 서버 주소(MAIL_RELAY_URL)를 확인해 주세요.';
+  if (e && e.relay === 'secret') return '중계 서버 인증 실패: 중계 비밀키(MAIL_RELAY_SECRET)가 Worker의 RELAY_SECRET과 다릅니다.';
+  if (/534|535|Username and Password not accepted|BadCredentials|Invalid login|authentication failed|Application-specific password|Access denied/i.test(msg)) {
+    return '인증 실패(535): 메일 서버가 계정/비밀번호를 거부했습니다. Gmail은 16자리 앱 비밀번호와 2단계 인증을, 하이웍스는 계정 전체 주소와 POP3/SMTP 사용 설정을 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
-  if (e && e.relay === 'secret') {
-    return '중계 서버 인증 실패: 사이트의 중계 비밀키(MAIL_RELAY_SECRET)가 Cloudflare Worker에 등록한 RELAY_SECRET과 다릅니다.';
-  }
-  if (mailProvider() === 'hiworks' && /535|authentication failed|Access denied|Invalid login/i.test(msg)) {
-    return '인증 실패(535): 서버 연결은 정상이지만 하이웍스가 아이디/비밀번호를 거부했습니다. '
-      + '① 로그인 아이디가 하이웍스 계정 전체 주소(예: hun1878@weplatform.kr)인지 ② 하이웍스 메일 > 환경설정 > POP3/SMTP 설정이 "사용"인지 '
-      + '③ 메일 전용(자동발송) 비밀번호를 만든 계정이면 로그인 비밀번호 대신 그 전용 비밀번호를 입력했는지 ④ 하이웍스에 허용 IP·허용 국가 제한이 있다면 접속 위치(중계 서버는 서울)가 허용되는지 확인해 주세요. '
-      + '(서버 응답: ' + msg.replace(/s+/g, ' ').slice(0, 160) + ')';
-  }
-  if (/534|535|Username and Password not accepted|BadCredentials|Invalid login|authentication failed|Application-specific password/i.test(msg)) {
-    return '인증 실패(535): Gmail이 계정/비밀번호를 거부했습니다. ① Gmail 계정 주소가 정확한지 ② 비밀번호 칸에 일반 비밀번호가 아니라 16자리 "앱 비밀번호"를 넣었는지 '
-      + '③ 그 Google 계정의 2단계 인증이 켜져 있는지 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
-  }
-  if (e && e.relay === 'connect') {
-    return mailProvider() === 'hiworks'
-      ? '중계 서버가 하이웍스(smtps.hiworks.com:465)에 연결하지 못했습니다: ' + msg.slice(0, 160) + ' — 하이웍스는 해외 IP 접속을 받지 않아 중계 Worker가 서울 리전에서 실행돼야 합니다. relay/wrangler.toml의 [placement] 설정이 배포돼 있는지 확인해 주세요.'
-      : '중계 서버가 Gmail 발송 서버(smtp.gmail.com:465)에 연결하지 못했습니다: ' + msg.slice(0, 160);
-  }
-  if (e && e.relay === 'request') {
-    return '중계 서버가 요청을 거부했습니다: ' + msg.slice(0, 200) + ' (relay 폴더의 Worker가 최신 버전으로 배포되어 있는지 확인해 주세요)';
-  }
-  if (viaRelay) return '발송 실패 (' + e.relay + (code ? ' ' + code : '') + '): ' + msg.slice(0, 300);
+  if (e && e.relay === 'connect') return '중계 서버가 메일 서버에 연결하지 못했습니다: ' + msg.slice(0, 160);
+  if (e && e.relay) return '발송 실패 (' + e.relay + (code ? ' ' + code : '') + '): ' + msg.slice(0, 300);
   if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || /timed? ?out|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg)) {
-    if (process.env.RENDER) {
-      return '서버 연결 실패(시간 초과): Render 무료 플랜은 외부 메일 발송 포트(25·465·587)를 차단해 메일 서버에 직접 접속할 수 없습니다. '
-        + '관리 > API 관리에 중계 서버(Cloudflare Worker) 주소와 비밀키를 등록해 주세요. 계정·비밀번호 문제가 아닙니다. (' + msg.slice(0, 80) + ')';
-    }
-    return (mailProvider() === 'hiworks' ? '하이웍스 발송 서버(smtps.hiworks.com:465)' : 'Gmail 발송 서버(smtp.gmail.com:465)') + ' 연결 실패: ' + msg.slice(0, 120);
+    if (process.env.RENDER) return '서버 연결 실패: Render 무료 플랜은 SMTP 포트(25·465·587)를 차단합니다. 발송 경로를 api(Brevo·Resend)로 바꾸거나 중계 서버를 등록해 주세요. (' + msg.slice(0, 80) + ')';
+    return '메일 서버 연결 실패: ' + msg.slice(0, 120);
   }
   return msg;
 }
 
-async function verifySmtp() {
-  const t = getTransporter();
-  try { await t.verify(); }
-  catch (e) { throw new Error(explainSmtpError(e)); }
-  return true;
-}
-
-function escapeHtml(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
-// {{업체명}} 과 {담당자명} 두 형식 모두 치환. 한 겹 중괄호는 아는 이름일 때만 바꾸고 나머지는 그대로 둔다
-function applyTemplate(text, vars) {
-  return String(text || '').replace(/\{\{\s*([^{}]+?)\s*\}\}|\{\s*([가-힣A-Za-z_]+)\s*\}/g, (m, dbl, single) => {
-    if (dbl !== undefined) return vars[dbl] !== undefined ? vars[dbl] : '';
-    return vars[single] !== undefined ? vars[single] : m;
-  });
-}
-
-// 수신자별 치환 값
-function mailVars({ company, contact, industry, sender }) {
-  return {
-    '업체명': company || '담당자', '회사명': company || '담당자', '브랜드명': company || '귀사',
-    '담당자명': contact || '담당자', '담당자': contact || '담당자',
-    '업종': industry || '', '발송자': sender || '',
-  };
-}
-
-function bodyToHtml(body, vars) {
-  const t = applyTemplate(body, vars);
-  // 이미 HTML이면 그대로, 아니면 줄바꿈 -> <br>
-  if (/<\/?[a-z][\s\S]*>/i.test(t)) return t;
-  return `<div style="font-family:'Malgun Gothic',Apple SD Gothic Neo,sans-serif;font-size:14px;line-height:1.7;color:#222;white-space:pre-wrap">${escapeHtml(t)}</div>`;
-}
-
-// 캠페인 생성: recipients = [{email, name, company_id, industry}]
-function createCampaign({ kind, industry, document, senderName, senderEmail, subject, body, recipients, excludeAdvertisers }) {
-  const sets = blockedSets();
-  const advDomains = new Set();
-  const advNames = new Set();
-  const advEmails = new Set();
-  if (excludeAdvertisers) {
-    for (const a of db.prepare('SELECT name, website, email FROM advertisers').all()) {
-      if (a.name) advNames.add(a.name.replace(/\s+/g, '').toLowerCase());
-      const d = require('../db').normalizeDomain(a.website);
-      if (d) advDomains.add(d);
-      for (const e of require('../db').splitEmails(a.email)) advEmails.add(e);
-    }
-  }
-  const seen = new Set();
-  const insertCampaign = db.prepare(`INSERT INTO campaigns(kind, industry, document_id, document_title, sender_name, sender_email, subject, body, total, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')`);
-  const insertSend = db.prepare(`INSERT INTO sends(campaign_id, company_id, company_name, email, industry, status, error, contact_name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-  // 수신자가 수천 명이어도 한 번에 저장한다 (건건이 저장하면 느린 디스크에서 요청이 멈춘 것처럼 보인다)
-  db.exec('BEGIN');
-  try {
-  const r = insertCampaign.run(kind, industry || '', document ? document.id : null, document ? document.title : '', senderName || '', senderEmail || '', subject, body || '', 0);
-  const cid = Number(r.lastInsertRowid);
-  let total = 0, skipped = 0;
-  for (const rc of recipients) {
-    const email = normalizeEmail(rc.email);
-    if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) continue;
-    if (seen.has(email)) continue;
-    seen.add(email);
-    let reason = isBlocked(sets, { name: rc.name, website: rc.website, email });
-    if (!reason && excludeAdvertisers) {
-      const n = (rc.name || '').replace(/\s+/g, '').toLowerCase();
-      const ed = email.split('@')[1];
-      if ((n && advNames.has(n)) || advEmails.has(email) || (ed && advDomains.has(ed))) reason = '기광고주';
-    }
-    if (reason) {
-      insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'skipped', `제외: ${reason}`, rc.contact_name || '');
-      skipped++;
-    } else {
-      insertSend.run(cid, rc.company_id || null, rc.name || '', email, rc.industry || industry || '', 'queued', '', rc.contact_name || '');
-      total++;
-    }
-  }
-  db.prepare('UPDATE campaigns SET total = ?, skipped = ? WHERE id = ?').run(total, skipped, cid);
-  db.exec('COMMIT');
-  return { id: cid, total, skipped };
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch { /* 이미 끝남 */ }
-    throw e;
-  }
-}
-
-const running = new Set();
-// 발송은 요청과 별개로 돌아가므로, 어떤 오류가 나도 서버가 멈추지 않게 여기서 모두 받는다
-async function runCampaign(cid) {
-  if (running.has(cid)) return;
-  running.add(cid);
-  try { await runCampaignInner(cid); }
-  catch (e) {
-    console.error('[mailer] 발송 중 예기치 못한 오류:', e);
-    try { db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(('발송 중 오류: ' + ((e && e.message) || e)).slice(0, 500), cid); } catch { /* noop */ }
-  } finally { running.delete(cid); }
-}
-async function runCampaignInner(cid) {
-  const camp = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(cid);
-  if (!camp) { running.delete(cid); return; }
-  let doc = null;
-  if (camp.document_id) doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(camp.document_id);
-  db.prepare("UPDATE campaigns SET status = 'sending' WHERE id = ?").run(cid);
+async function runSmtpCampaign(cid, camp, doc) {
+  const mc = mailConfig();
   const SMTP = smtpConfig();
   let t;
-  try { t = getTransporter(); }
-  catch (e) {
-    db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(e.message, cid);
-    running.delete(cid); return;
-  }
+  try { t = getTransporter(); } catch (e) { setCampaignError(cid, e.message); return; }
   const queue = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
-  const fromName = camp.sender_name || SMTP.fromName;
-  const replyTo = (camp.sender_email && camp.sender_email !== SMTP.from ? camp.sender_email : SMTP.replyTo) || undefined;
-  // 첨부 파일은 한 번만 읽어 모든 수신자에게 재사용한다 (메일마다 디스크에서 다시 읽지 않음)
-  let attachments = [];
-  let sharedAttachment = null;          // 중계 서버로 한꺼번에 보낼 때: base64로 한 번만 만든 공통 첨부
-  const batched = !!SMTP.relayUrl && typeof t.sendBatch === 'function';
-  if (doc) {
-    try {
-      const content = fs.readFileSync(path.join(UPLOAD_DIR, doc.stored));
-      if (batched) sharedAttachment = foldedBase64(content); else attachments = [{ filename: doc.filename, content }];
-    } catch (e) {
-      db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run('첨부 자료 파일을 읽지 못했습니다: ' + e.message, cid);
-      running.delete(cid); return;
-    }
-  }
+  const fromName = camp.sender_name || mc.fromName;
+  const replyTo = (camp.sender_email && camp.sender_email !== SMTP.from ? camp.sender_email : mc.replyTo) || undefined;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  // 일시적인 거절(4xx: "잠시 후 다시 시도")은 아무것도 전달되지 않은 상태이므로 간격을 두고 다시 시도한다
-  const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
-  const sendWithRetry = async (mail) => {
-    for (let attempt = 1; ; attempt++) {
-      try { return await t.sendMail(mail); }
-      catch (e) { if (attempt >= 3 || !isTemporary(e)) throw e; await sleep(2000 * attempt); }
-    }
-  };
-
-  let aborted = false;
-  const tx = (fn) => {
-    db.exec('BEGIN');
-    try { fn(); db.exec('COMMIT'); } catch (e) { try { db.exec('ROLLBACK'); } catch { /* 이미 끝남 */ } throw e; }
-  };
-  // 회신(In-Reply-To)과 맞춰 볼 수 있도록 Message-ID를 직접 정해 둔다 (기록은 호출한 쪽에서)
   const buildMail = (s) => {
-    const vars = mailVars({ company: s.company_name, contact: s.contact_name, industry: s.industry, sender: fromName });
-    const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(SMTP.from).split('@')[1] || 'weplatform.kr'}>`;
-    return {
-      messageId,
-      from: `"${fromName}" <${SMTP.from}>`,
-      to: s.email,
-      replyTo,
-      subject: applyTemplate(camp.subject, vars),
-      html: bodyToHtml(camp.body, vars),
-      text: applyTemplate(camp.body, vars).replace(/<[^>]+>/g, ''),
-      attachments,
-    };
+    const c = buildContent(camp, s, doc, mc);
+    const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(mc.from).split('@')[1] || 'weplatform.kr'}>`;
+    return { messageId, from: `"${fromName}" <${SMTP.from}>`, to: s.email, replyTo, subject: c.subject, html: c.html, text: c.text };
   };
-  const stopCampaign = (reason) => {
-    if (!aborted) db.prepare("UPDATE campaigns SET status = 'error', error = ?, finished_at = datetime('now','localtime') WHERE id = ?").run(String(reason).slice(0, 500), cid);
-    aborted = true;
-  };
-  // 인증 실패·중계 서버 장애는 모든 수신자에게 동일하게 실패하므로 캠페인을 중단하고 남은 건은 대기 상태로 둔다
+  let aborted = false;
+  const stop = (reason) => { if (!aborted) setCampaignError(cid, reason); aborted = true; };
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
+  const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
 
-  // ---- 중계 서버 경유: 한 번의 접속·로그인으로 여러 통을 묶어서 보낸다 ----
-  // 메일마다 접속·로그인하면 통당 1~2초가 걸리므로, 묶음(기본 20통)마다 한 번만 접속하고 첨부는 묶음당 한 번만 올린다.
-  async function runBatched() {
+  if (SMTP.relayUrl && typeof t.sendBatch === 'function') {
+    // 중계 서버: 한 번의 접속·로그인으로 여러 통
     const pending = queue.slice();
     const attempts = new Map();
-    const maxChunk = sharedAttachment && sharedAttachment.length > 2 * 1024 * 1024 ? 8 : 20;
-    // 처음부터 동시 접속 수만큼 나눠 담되(적게 보낼 때도 모든 줄이 일하도록), 한 묶음은 maxChunk를 넘지 않게
-    // 큰 첨부는 접속마다 한 번씩 올라가므로, 동시에 올라가는 양이 약 40MB를 넘지 않도록 접속 수를 줄인다 (무료 서버의 메모리 보호)
-    const lanes = Math.max(1, Math.min(SMTP.concurrency, sharedAttachment ? Math.floor(40 * 1048576 / sharedAttachment.length) : SMTP.concurrency));
-    const chunkSize = Math.max(1, Math.min(maxChunk, Math.ceil(queue.length / lanes)));
-    let cooldownUntil = 0;
-    let stalls = 0;
+    const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / SMTP.concurrency)));
+    let cooldownUntil = 0, stalls = 0;
     async function worker() {
       while (!aborted) {
         if (cooldownUntil > Date.now()) await sleep(cooldownUntil - Date.now());
         if (!pending.length) return;
         const chunk = pending.splice(0, chunkSize);
-        let messages;
-        try {
-          const mails = chunk.map(buildMail);
-          messages = [];
-          for (const mail of mails) {
-            const parts = await buildParts(mail, doc ? doc.filename : '');
-            messages.push({ to: mail.to, ...parts });
-          }
-          tx(() => { const up = db.prepare('UPDATE sends SET message_id = ? WHERE id = ?'); chunk.forEach((s, i) => { try { up.run(mails[i].messageId, s.id); } catch { /* 컬럼이 없는 예전 DB */ } }); });
-        } catch (e) {
-          // 메일을 만들지 못한 경우(데이터 문제): 이 묶음만 실패로 두고 계속한다
-          tx(() => { for (const s of chunk) db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(('메일 생성 실패: ' + e.message).slice(0, 500), s.id); db.prepare('UPDATE campaigns SET failed = failed + ? WHERE id = ?').run(chunk.length, cid); });
-          continue;
+        const mails = chunk.map(buildMail);
+        const messages = [];
+        for (const mail of mails) {
+          const info = await mimeBuilder.sendMail(mail);
+          let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
+          if (!raw.endsWith('\r\n')) raw += '\r\n';
+          messages.push({ to: mail.to, pre: raw, post: '', shared: false });
         }
+        tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
         let res;
-        try { res = await t.sendBatch(SMTP.from, messages, sharedAttachment); }
+        try { res = await t.sendBatch(SMTP.from, messages); }
         catch (e) {
-          let reason = explainSmtpError(e);
-          if (e && e.relay === 'http' && /not found|HTTP 404/i.test(e.message)) {
-            stopCampaign('중계 서버(Cloudflare Worker)가 묶음 발송을 지원하지 않는 예전 버전입니다. relay 폴더에서 npx wrangler deploy 로 다시 배포해 주세요.');
-            return;
-          }
-          if (isFatal(e, reason)) { stopCampaign(reason); return; }      // 이 묶음은 대기 상태로 남는다
-          // 그 밖의 오류(일시적인 접속·응답 문제): 잠시 뒤 두 번까지 다시 보내고, 그래도 안 되면 실패로 기록
+          const reason = explainSmtpError(e);
+          if (isFatal(e, reason)) { stop(reason); return; }
           const tries = Math.max(...chunk.map((s) => attempts.get(s.id) || 0)) + 1;
           if (tries < 3) { chunk.forEach((s) => attempts.set(s.id, tries)); pending.push(...chunk); cooldownUntil = Date.now() + 2000 * tries; continue; }
-          tx(() => { for (const s of chunk) db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id); db.prepare('UPDATE campaigns SET failed = failed + ? WHERE id = ?').run(chunk.length, cid); });
-          continue;
+          markFailed(cid, chunk, reason); continue;
         }
         const results = Array.isArray(res.results) ? res.results : [];
-        let sent = 0, failed = 0, requeue = [], fatal = null;
+        let sent = 0, failed = 0; const requeue = []; let fatal = null;
         tx(() => {
           results.forEach((r, i) => {
-            const s = chunk[i];
-            if (!s) return;
-            if (r.ok) {
-              db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime') WHERE id = ?").run(s.id);
-              sent++;
-              return;
-            }
-            const n = (attempts.get(s.id) || 0) + 1;
-            attempts.set(s.id, n);
-            if (r.temp && n < 3) { requeue.push(s); return; }      // 일시 거절(4xx)은 간격을 두고 다시 시도
-            const reason = explainSmtpError({ message: r.error, responseCode: r.code || undefined, relay: r.stage || 'http' })
-              + (r.ambiguous ? ' (전달 여부를 확인하지 못해 중복 발송을 막으려고 자동 재시도하지 않았습니다. 받는 쪽에 도착했는지 확인 후 필요하면 재발송하세요.)' : '');
-            db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
-            failed++;
+            const s = chunk[i]; if (!s) return;
+            if (r.ok) { db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id); sent++; return; }
+            const n = (attempts.get(s.id) || 0) + 1; attempts.set(s.id, n);
+            if (r.temp && n < 3) { requeue.push(s); return; }
+            const reason = explainSmtpError({ message: r.error, responseCode: r.code || undefined, relay: r.stage || 'http' });
+            db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id); failed++;
             if (isFatal({ relay: r.stage }, reason) && !fatal) fatal = reason;
           });
           if (sent || failed) db.prepare('UPDATE campaigns SET sent = sent + ?, failed = failed + ? WHERE id = ?').run(sent, failed, cid);
         });
-        const unsent = chunk.slice(results.length);              // 접속이 중간에 멈춰 보내지 못한 나머지
-        if (requeue.length || unsent.length) {
-          pending.push(...requeue, ...unsent);
-          if (requeue.length) cooldownUntil = Date.now() + 4000;  // 일시 거절이면 속도를 늦춘다
+        const unsent = chunk.slice(results.length);
+        if (requeue.length || unsent.length) { pending.push(...requeue, ...unsent); if (requeue.length) cooldownUntil = Date.now() + 4000; }
+        if (fatal) { stop(fatal); return; }
+        if (!results.length) { if (++stalls >= 4) { stop('중계 서버가 메일을 처리하지 못했습니다. 잠시 뒤 재시도 해주세요.'); return; } cooldownUntil = Date.now() + 2000; } else stalls = 0;
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(SMTP.concurrency, Math.max(1, pending.length)) }, worker));
+  } else {
+    // 직접 접속: 동시에 여러 줄
+    let next = 0;
+    async function lane() {
+      while (!aborted) {
+        const s = queue[next++]; if (!s) return;
+        const mail = buildMail(s);
+        db.prepare("UPDATE sends SET message_id = ?, provider = ? WHERE id = ?").run(mail.messageId, SMTP.provider, s.id);
+        try {
+          for (let attempt = 1; ; attempt++) {
+            try { await t.sendMail(mail); break; }
+            catch (e) { if (attempt >= 3 || !isTemporary(e)) throw e; await sleep(2000 * attempt); }
+          }
+          db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id);
+          db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
+        } catch (e) {
+          const reason = explainSmtpError(e);
+          db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
+          db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
+          if (isFatal(e, reason)) { stop(reason); return; }
         }
-        if (fatal) { stopCampaign(fatal); return; }
-        // 한 통도 처리되지 못하고 같은 일이 되풀이되면 무한 반복하지 않도록 멈춘다
-        if (!results.length) { if (++stalls >= 4) { stopCampaign('중계 서버가 메일을 처리하지 못했습니다. 잠시 뒤 재시도 해주세요.'); return; } cooldownUntil = Date.now() + 2000; } else stalls = 0;
+        if (SMTP.interval > 0) await sleep(SMTP.interval);
       }
     }
-    await Promise.all(Array.from({ length: Math.min(lanes, Math.max(1, pending.length)) }, worker));
+    await Promise.all(Array.from({ length: Math.min(SMTP.concurrency, Math.max(1, queue.length)) }, lane));
   }
-
-  // ---- 직접 접속(중계 서버 없음): 동시에 여러 통을 보낸다. 한 줄은 앞사람이 끝나야 다음 사람으로 넘어간다. ----
-  let next = 0;
-  async function lane() {
-    while (!aborted) {
-      const s = queue[next++];
-      if (!s) return;
-      const mail = buildMail(s);
-      const messageId = mail.messageId;
-      try { db.prepare('UPDATE sends SET message_id = ? WHERE id = ?').run(messageId, s.id); } catch { /* 컬럼이 없는 예전 DB */ }
-      try {
-        await sendWithRetry(mail);
-        db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime') WHERE id = ?").run(s.id);
-        db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
-      } catch (e) {
-        const reason = explainSmtpError(e);
-        db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
-        db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
-        if (isFatal(e, reason)) { stopCampaign(reason); return; }
-      }
-      if (SMTP.interval > 0) await sleep(SMTP.interval);
-    }
-  }
-  try {
-    if (batched) await runBatched();
-    else await Promise.all(Array.from({ length: Math.min(SMTP.concurrency, queue.length) }, lane));
-  } catch (e) {
-    stopCampaign('발송 중 오류: ' + ((e && e.message) || e));
-  }
-  if (!aborted) db.prepare("UPDATE campaigns SET status = 'done', finished_at = datetime('now','localtime') WHERE id = ?").run(cid);
-  running.delete(cid);
+  if (!aborted) finishCampaign(cid);
 }
 
-async function sendTestMail({ to, subject, body, document, senderName }) {
+// ---------------------------------------------------------------------------
+// 연결 테스트 · 테스트 발송
+// ---------------------------------------------------------------------------
+async function verifyProvider(name) {
+  if (name === 'brevo') return P.brevoVerify();
+  if (name === 'resend') return P.resendVerify();
+  const t = getTransporter();
+  try { await t.verify(); } catch (e) { throw new Error(explainSmtpError(e)); }
+  return { ok: true };
+}
+// 현재 발송 경로의 연결 확인 (화면의 "발송 연결 테스트")
+async function verifySmtp() {
+  if (mailProvider() === 'api') {
+    const c = P.providerConfig();
+    if (c.dryRun) return { dryRun: true };
+    const out = {};
+    const errors = [];
+    if (c.brevo.key) { try { out.brevo = await P.brevoVerify(); } catch (e) { errors.push(e.message); } }
+    if (c.resend.key) { try { out.resend = await P.resendVerify(); } catch (e) { errors.push(e.message); } }
+    if (!c.brevo.key && !c.resend.key) throw new Error('Brevo 또는 Resend API 키를 먼저 등록해 주세요.');
+    if (errors.length && !Object.keys(out).length) throw new Error(errors.join(' / '));
+    return { ...out, warnings: errors };
+  }
+  return verifyProvider(mailProvider());
+}
+
+async function sendTestMail({ to, subject, body, document, senderName, adMark, via }) {
+  const mc = mailConfig();
+  const fake = { id: 0, email: to, company_name: '테스트업체', contact_name: '홍길동', industry: '테스트' };
+  const camp = { subject: subject || '(제목 없음)', body: body || '', sender_name: senderName || mc.fromName, ad_mark: adMark ? 1 : 0, kind: 'test' };
+  const c = buildContent(camp, fake, document || null, mc, { test: true });
+  const provider = mailProvider();
+  if (provider === 'api') {
+    const q = P.quotaStatus();
+    const pick = via && ['brevo', 'resend'].includes(via) ? via : (q.brevo.configured && q.brevo.remaining > 0 ? 'brevo' : (q.resend.configured ? 'resend' : 'brevo'));
+    if (!q[pick].configured) throw new Error(`${P.label(pick)} API 키가 설정되지 않았습니다.`);
+    const from = { name: camp.sender_name, email: mc.from, replyTo: mc.replyTo };
+    const msg = { ...c, to, toName: '테스트', ref: 'wp-test' };
+    const r = pick === 'brevo' ? await P.brevoSendBatch(from, [msg]) : await P.resendSendBatch(from, [msg]);
+    return { provider: pick, id: r[0] && r[0].id };
+  }
   const t = getTransporter();
   const SMTP = smtpConfig();
-  const vars = mailVars({ company: '테스트업체', contact: '홍길동', industry: '테스트', sender: senderName || SMTP.fromName });
-  try { await sendTestMailInner(t, SMTP, vars, { to, subject, body, document, senderName }); }
+  try { await t.sendMail({ from: `"${camp.sender_name}" <${SMTP.from}>`, to, replyTo: mc.replyTo || undefined, subject: c.subject, html: c.html, text: c.text }); }
   catch (e) { throw new Error(explainSmtpError(e)); }
-}
-async function sendTestMailInner(t, SMTP, vars, { to, subject, body, document, senderName }) {
-  await t.sendMail({
-    from: `"${senderName || SMTP.fromName}" <${SMTP.from}>`,
-    to,
-    replyTo: SMTP.replyTo || undefined,
-    subject: '[테스트] ' + applyTemplate(subject, vars),
-    html: bodyToHtml(body, vars),
-    attachments: document ? [{ filename: document.filename, path: path.join(UPLOAD_DIR, document.stored) }] : [],
-  });
+  return { provider };
 }
 
-module.exports = { lastRelay, smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig, explainSmtpError, mailProvider, applyTemplate, mailVars };
+module.exports = {
+  mailProvider, mailConfig, smtpConfig, mailStatus, smtpStatus, publicUrl,
+  createCampaign, runCampaign, startScheduler, sendTestMail, verifySmtp, verifyProvider,
+  applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError,
+  quotaStatus: P.quotaStatus,
+};

@@ -1,4 +1,4 @@
-/* 위플랫폼 영업 자동화 - 세일즈 현황 화면 (대시보드 · DB 현황 · 본문 양식 · API 관리)
+/* 위플랫폼 메일 자동화 - 세일즈 현황 화면 (대시보드 · DB 현황 · 본문 양식 · API 관리)
    app.js가 window.WP_EXT(WP)를 호출해 연결한다. */
 window.WP_EXT = function (WP) {
   const { $, $$, esc, fmt, api, toast, modal, tag, routes, ext } = WP;
@@ -15,6 +15,8 @@ window.WP_EXT = function (WP) {
 
     const draw = async () => {
       const d = await api('/sales/dashboard?period=' + period);
+      const meta = WP.meta ? WP.meta() : null;
+      const q = meta && meta.smtp && meta.smtp.provider === 'api' ? await api('/mail/quota').catch(() => null) : null;
       const k = d.kpis, tw = d.thisWeek, nw = d.nextWeek, pn = periodName[period];
       const kpi = (no, label, value, unit, sub, hero) => `
         <div class="skpi ${hero ? 'hero' : ''}">
@@ -46,6 +48,12 @@ window.WP_EXT = function (WP) {
           ${kpi('07', '뉴스레터 수신동의', k.consent, '건', `누적 ${fmt(k.consentTotal)}건 · 뉴스레터 발송 대상`)}
         </div>
 
+        ${q ? `<section class="card" style="margin-bottom:16px">
+          <div class="card-head"><div><div class="seyebrow">오늘 발송 한도 · ${esc(q.day)}</div><h2>${fmt(q.used)} / ${fmt(q.limit)}건 사용 · 남은 <span style="color:var(--ok)">${fmt(q.remaining)}</span>건</h2></div>
+            <div class="inline">${q.dryRun ? tag('모의 발송 모드', 'warn') : ''}${q.scheduled ? `<span class="small">예약 대기 <b>${fmt(q.scheduled)}</b>건${q.nextScheduledAt ? ' · ' + esc(q.nextScheduledAt) : ''}</span>` : ''}<a class="btn btn-sm" href="#/manage/api">API 관리</a></div></div>
+          <div class="grid grid-2">${[['Brevo (주 발송)', q.brevo], ['Resend (보조)', q.resend]].map(([name, p]) => `<div><div class="qbar-line"><span>${name}${p.configured ? '' : ' <span class="tag bad">미설정</span>'}</span><span>${fmt(p.used)} / ${fmt(p.limit)}건</span></div><div class="qbar"><i style="width:${p.limit ? Math.min(100, Math.round(p.used / p.limit * 100)) : 0}%"></i></div></div>`).join('')}</div>
+          <div class="small muted mt">Brevo 한도를 먼저 쓰고 다 차면 Resend로 넘어갑니다. 둘 다 소진되면 남은 건은 다음 날 ${q.startHour}시에 자동 발송됩니다.</div>
+        </section>` : ''}
         <div class="sdash-row">
           <section class="card sdash-replies">
             <div class="card-head">
@@ -239,75 +247,84 @@ window.WP_EXT = function (WP) {
   };
 
   // =====================================================================
-  // 관리 › API 관리  (발신 · 수신: Gmail 계정 하나)
+  // 관리 › API 관리  (1 발송: Brevo + Resend API · 2 발송 정보 · 3 수신: Gmail IMAP · 4 웹훅 · 5 하이웍스(보류))
   // =====================================================================
   ext.renderApiSettings = async (container) => {
     const draw = async () => {
       const d = await api('/settings');
       const st = await api('/storage').catch(() => ({ enabled: false, error: '보관 상태를 확인하지 못했습니다.' }));
       const when = (iso) => { const t = new Date(iso); return isNaN(t) ? '-' : t.toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
-      const by = (g) => d.fields.filter(f => f.group === g);
-      const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', f.def || /REPLY_TO|MAIL_FROM$/.test(f.key) ? '' : 'bad');
+      const by = (...groups) => d.fields.filter(f => groups.includes(f.group));
+      const field = (key) => d.fields.find(f => f.key === key) || {};
+      const optional = /REPLY_TO|MAIL_FROM$|RELAY|SMTP_|POP3_|INBOX_STORE_ALL|MAIL_DRY_RUN|MAIL_FOOTER|PUBLIC_URL|WEBHOOK_TOKEN|NAVER|SHEET|DAILY_LIMIT|SCHEDULE_HOUR|INBOX_/;
+      const srcTag = (f) => f.source === 'db' ? tag('화면에서 설정', 'ok') : f.source === 'env' ? tag('환경변수', 'info') : tag('미설정', f.def || optional.test(f.key) ? '' : 'bad');
       const input = (f) => `<label class="field"><span>${esc(f.label)} ${srcTag(f)}</span><input name="${f.key}" value="${esc(f.value)}" placeholder="${esc(f.def || '')}" ${f.secret ? 'autocomplete="new-password"' : ''}><span class="help mono">${f.key}</span></label>`;
       const testBtn = (id, label) => `<button type="button" class="btn btn-sm" id="${id}">${label}</button><span class="small" id="${id}Msg"></span>`;
       const card = (title, sub, fields, tests = '', help = '') => `
-        <div class="card"><div class="card-head"><div><h2>${title}</h2><div class="sub">${sub}</div></div><div class="inline">${tests}</div></div>${help}<div class="form-row">${fields.map(input).join('')}</div></div>`;
-      const rewritten = d.smtp.user && d.smtp.from && d.smtp.from.toLowerCase() !== d.smtp.user.toLowerCase();
-      const hiworks = d.smtp.provider === 'hiworks';
-      const providerName = hiworks ? '하이웍스' : 'Gmail';
+        <div class="card"><div class="card-head"><div><h2>${title}</h2><div class="sub">${sub}</div></div><div class="inline">${tests}</div></div>${help}${fields.length ? `<div class="form-row">${fields.map(input).join('')}</div>` : ''}</div>`;
+      const ul = (items) => `<div class="note" style="margin-top:12px"><ul style="margin:0 0 0 18px;padding:0;line-height:1.8">${items.map(i => `<li>${i}</li>`).join('')}</ul></div>`;
+      const sm = d.smtp, q = sm.quota || {}, ib = d.inbox || {};
+      const isApi = sm.provider === 'api';
+      const provName = { api: 'Brevo + Resend API', gmail: 'Gmail SMTP (비상용)', hiworks: '하이웍스 SMTP (보류)' }[sm.provider] || sm.provider;
+      const prov = (name, p) => p ? (p.configured ? `${name} <b>${fmt(p.used)}/${fmt(p.limit)}</b>` : `${name} <span class="tag bad">미설정</span>`) : name;
+      const gmailUser = ib.user || field('GMAIL_USER').value || '';
 
       container.innerHTML = `
-        <div class="note">여기서 저장한 값은 환경변수보다 <b>우선</b> 적용되며 바로 반영됩니다. 비워 두면 Render 환경변수 값으로 돌아갑니다. 비밀 값은 가려서 표시되며, 바꾸려면 새 값을 입력하세요.<br>
+        <div class="note">여기서 저장한 값은 환경변수보다 <b>우선</b> 적용되며 바로 반영됩니다. 비워 두면 Render 환경변수 값으로 돌아갑니다. 비밀 값(API 키 · 비밀번호)은 가려서 표시되며, 바꾸려면 새 값을 입력하세요. <b>API 키와 비밀번호는 이 화면이나 Render 환경변수에만 넣고 문서 · 채팅에는 적지 않습니다.</b><br>
         <span class="small muted">${st.enabled ? '여기서 저장한 값도 아래 데이터 보관소에 함께 저장되어 재배포 뒤에도 유지됩니다.' : '데이터 보관이 꺼져 있으면 재배포 시 화면에서 저장한 값이 사라집니다. 오래 쓸 값은 Render 대시보드의 Environment에도 넣어 두세요.'}</span></div>
         <div class="card"><div class="card-head"><div><h2>데이터 보관</h2><div class="sub">발송 내역 · 업체 DB · 등록 자료 · 대시보드 기록 · 화면 설정을 Cloudflare 보관소에 자동 저장하고, 서버가 다시 켜질 때 되살립니다</div></div>
           <div class="inline"><button type="button" class="btn btn-sm" id="storeSave" ${st.enabled ? '' : 'disabled'}>지금 저장</button><span class="small" id="storeSaveMsg"></span></div></div>
           ${st.enabled ? `<div class="note ${st.error ? 'warn' : ''}" style="margin-top:12px">
               <ul style="margin:0 0 0 18px;padding:0;line-height:1.8">
                 <li>상태: <b>${st.error ? '저장 오류' : '자동 저장 중'}</b>${st.pending ? ' · 저장 대기 중인 변경 있음' : ''}${st.error ? ` — ${esc(st.error)}` : ''}</li>
-                <li>마지막 저장: <b>${st.lastSavedAt ? esc(when(st.lastSavedAt)) : '아직 없음'}</b>${st.lastSize ? ` · ${fmt(Math.max(1, Math.round(st.lastSize / 1024)))}KB` : ''} · 첨부 자료 ${fmt(st.files)}개</li>
+                <li>마지막 저장: <b>${st.lastSavedAt ? esc(when(st.lastSavedAt)) : '아직 없음'}</b>${st.lastSize ? ` · ${fmt(Math.max(1, Math.round(st.lastSize / 1024)))}KB` : ''} · 등록 자료 ${fmt(st.files)}개</li>
                 <li>이번 서버 시작 때: ${st.restored === 'snapshot' ? `보관본(${esc(when(st.snapshotSavedAt))} 저장분)을 불러왔습니다` : '보관본이 없어 새로 시작했습니다'}</li>
                 <li>변경이 생기면 수십 초 안에 자동 저장되며, 날짜별 사본을 14일간 따로 보관합니다.</li>
               </ul></div>`
             : `<div class="note warn" style="margin-top:12px">데이터 보관이 꺼져 있습니다. ${esc(st.error || '환경변수 DATA_STORE_KEY가 설정되지 않았습니다 (로컬 개발 환경에서는 꺼져 있는 것이 정상입니다).')}<br>이 상태에서는 서버가 다시 켜질 때 데이터가 사라집니다.</div>`}
         </div>
         <form id="setForm">
-          ${card('사용할 메일 계정', `발신 · 수신에 쓰는 계정을 고릅니다. 현재 사용 중: <b>${hiworks ? '하이웍스' : 'Gmail'}</b> (${esc(d.smtp.user || '미설정')})`, by('provider'), '',
-            `<div class="note" style="margin-top:12px">칸에 <b>hiworks</b> 또는 <b>gmail</b>을 적고 저장하세요. 선택한 계정으로 메일 발송과 받은편지함 확인(회신 · 문의 · 반송)이 모두 이루어지며, 다른 계정은 사용하지 않습니다.</div>`)}
+          ${card('1. 발송 — Brevo + Resend API (주 발송)', `보낸 사람 <b>${esc(sm.fromName || '위플랫폼')} &lt;${esc(sm.from || '-')}&gt;</b> · 현재 발송 경로 <b>${provName}</b>${isApi ? ` · 오늘 ${prov('Brevo', q.brevo)} · ${prov('Resend', q.resend)} · 남은 <b>${fmt(q.remaining || 0)}</b>건 · 예약 대기 ${fmt(q.scheduled || 0)}건` : ''}${q.dryRun ? ' · <b style="color:var(--warn,#c47a00)">모의 발송 모드</b>' : ''}`, by('provider', 'api'),
+            testBtn('testBrevo', 'Brevo 연결 테스트') + testBtn('testResend', 'Resend 연결 테스트'),
+            ul([
+              'HTTPS API로 직접 보내므로 중계 서버 없이 빠르게 발송됩니다. <b>Brevo(하루 300통)</b>를 먼저 쓰고 다 차면 <b>Resend(하루 100통)</b>로 넘어가며, 둘 다 차면 남은 건은 <b>다음 날 ' + esc(String(q.startHour == null ? 9 : q.startHour)) + '시</b>에 자동 발송됩니다. 요금제를 올리면 한도 칸의 숫자만 바꾸면 됩니다.',
+              '두 서비스 모두 <b>weplatform.kr 도메인 인증</b>(SPF · DKIM · DMARC 레코드를 카페24 DNS에 추가)이 끝나야 contact@weplatform.kr 이름으로 나갑니다. 연결 테스트가 발신자 · 도메인 인증 상태도 함께 알려 줍니다.',
+              'API 키 만드는 곳: Brevo › SMTP &amp; API › API Keys, Resend › API Keys. 키는 이 화면이나 Render 환경변수에만 넣습니다.',
+              '발송 경로 칸: <b>api</b>(기본) · <b>gmail</b>(Brevo · Resend가 모두 막혔을 때 비상용 — 아래 Gmail 계정과 중계 서버 필요) · hiworks(보류).',
+            ]))}
 
-          ${card('하이웍스 계정 (발신 · 수신)', `보내는 서버 smtps.hiworks.com : 465 (SSL) · 받는 서버 pop3s.hiworks.com : 995 (SSL, POP3)${hiworks ? '' : ' · <b>현재 사용 안 함</b>'}`, by('hiworks'),
-            hiworks ? testBtn('testMailSend', '발송 연결 테스트') + testBtn('testMailRecv', '수신 연결 테스트') : '', `
-            <div class="note" style="margin-top:12px">
-              <ul style="margin:0 0 0 18px;padding:0;line-height:1.8">
-                <li>로그인 아이디는 하이웍스 <b>계정 전체 주소</b>(예: hun1878@weplatform.kr)이고, 수신자에게 보이는 공식 발송 주소(contact@weplatform.kr)는 아래 발송 정보에서 따로 정합니다.</li>
-                <li>하이웍스 메일 › 환경설정에서 <b>POP3/SMTP 설정을 "사용"</b>으로 켜 두어야 하고, 전용(자동발송) 비밀번호가 있는 계정은 그 비밀번호를 입력합니다.</li>
-                <li>하이웍스는 해외 IP 접속을 받지 않아, Render(해외)에서는 아래 중계 서버(서울 리전)를 거쳐 발송 · 수신합니다.</li>
-                <li>공식 주소(contact@)로 온 문의는 수신함과 <a href="#/manage/inquiries">고객 관리</a>에 자동 등록됩니다.</li>
-              </ul>
-            </div>`)}
+          ${card('2. 발송 정보 · 메일 하단 문구', `자료 다운로드 링크 · 수신거부 링크는 <b>${esc(sm.publicUrl || '')}</b> 주소로 만들어집니다`, by('mail'), '',
+            ul([
+              '모든 메일 하단에 발신자 정보와 <b>수신거부 링크</b>가 자동으로 붙습니다. 수신거부를 누른 주소는 <a href="#/manage/blocked">영업정지 리스트</a>에 자동 등록되어 다시 발송되지 않습니다.',
+              '회신 받을 주소(contact@weplatform.kr)로 온 답장은 하이웍스에서 아래 Gmail 받은편지함으로 <b>자동 전달(포워딩)</b>되어야 회신이 자동 반영됩니다.',
+              '첨부 대신 다운로드 링크를 보내므로 메일이 가볍고 스팸 판정이 줄어들며, 수신자가 링크를 열면 발송내역에 "열람"으로 표시됩니다.',
+            ]))}
 
-          ${card('Gmail 계정 (발신 · 수신)', `보내는 서버 smtp.gmail.com : 465 (SSL) · 받는 서버 imap.gmail.com : 993 (SSL) · 계정 <b>${esc(d.smtp.provider === 'gmail' ? (d.smtp.user || '미설정') : '미사용')}</b>${hiworks ? ' · <b>현재 사용 안 함</b>' : ''}`, by('gmail'),
-            hiworks ? '' : testBtn('testMailSend', '발송 연결 테스트') + testBtn('testMailRecv', '수신 연결 테스트'), `
-            <div class="note" style="margin-top:12px">
-              <ul style="margin:0 0 0 18px;padding:0;line-height:1.8">
-                <li>비밀번호 칸에는 Google 계정 비밀번호가 아니라 <b>16자리 앱 비밀번호</b>를 넣습니다 (2단계 인증이 켜진 계정에서 발급).</li>
-                <li>일반 Gmail 계정은 하루 약 500통까지 발송할 수 있습니다.</li>
-              </ul>
-            </div>`)}
+          ${card('3. 수신 — Gmail (받은편지함 IMAP · 비상용 보조 발송)', `계정 <b>${esc(gmailUser || '미설정')}</b> · ${ib.configured ? `imap.gmail.com:993 · ${ib.pollMinutes > 0 ? ib.pollMinutes + '분마다 자동 확인' : '수동 확인만'} · 마지막 확인 ${esc(ib.lastCheck || '없음')}` : '<b>수신 설정 안 됨</b>'}`, by('gmail', 'inbox'),
+            testBtn('testInbox', '수신 연결 테스트') + testBtn('testGmailSend', 'Gmail 발송 테스트'),
+            ul([
+              '발송은 Brevo · Resend가 맡고, Gmail은 <b>회신 · 반송 · 문의 메일을 읽는 용도</b>입니다. 하이웍스 contact@weplatform.kr 로 온 메일을 이 Gmail(weplatform0@gmail.com)로 자동 전달해 두세요.',
+              '비밀번호 칸에는 Google 계정 비밀번호가 아니라 <b>16자리 앱 비밀번호</b>를 넣습니다 (2단계 인증이 켜진 계정에서 발급).',
+              'Gmail 발송은 발송 경로를 gmail로 바꿨을 때만 쓰는 비상용입니다. Render 무료 플랜은 SMTP 포트가 막혀 있어 아래 SMTP 중계 서버를 함께 설정해야 합니다.',
+            ]))}
 
-          ${card('발송 정보', `수신자에게 보이는 보낸 사람: <b>${esc(d.smtp.fromName || '위플랫폼')} &lt;${esc(rewritten ? d.smtp.user : (d.smtp.from || d.smtp.user || '-'))}&gt;</b>${d.smtp.replyTo ? ` · 회신 수신 ${esc(d.smtp.replyTo)}` : ''}`, by('mail'), '',
-            (rewritten && !hiworks ? `<div class="note warn" style="margin-top:12px">보낸 사람 주소가 Gmail 계정(${esc(d.smtp.user)})과 다릅니다. Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보내므로, 수신자에게는 Gmail 주소가 표시됩니다. 이 칸을 비우면 Gmail 주소로 그대로 발송합니다.</div>` : '') +
-              (!hiworks && d.smtp.replyTo && d.smtp.replyTo.toLowerCase() !== (d.smtp.user || '').toLowerCase() ? `<div class="note" style="margin-top:12px">수신자의 답장은 <b>${esc(d.smtp.replyTo)}</b>(으)로 갑니다. 사이트가 회신을 자동으로 체크하려면 이 주소로 온 메일이 <b>Gmail 계정(${esc(d.smtp.user || '')}) 받은편지함으로 전달(포워딩)</b>되도록 메일 서비스에서 설정해 두어야 하며, Gmail에서는 이 주소로 온 메일이 스팸함으로 가지 않게 필터를 만들어 두세요.</div>` : '') +
-              (hiworks ? `<div class="note" style="margin-top:12px">하이웍스 계정으로 받은 메일 중 <b>${esc(d.smtp.from || d.smtp.user || '공식 주소')}</b>(으)로 온 메일이 수신함으로 읽혀, 발송한 업체의 회신은 발송내역에, 그 밖의 문의는 고객 관리에 자동 등록됩니다.</div>` : ''))}
+          ${card('4. 웹훅 — 반송 · 스팸 신고 · 수신거부 자동 반영', d.webhooks ? '아래 주소를 Brevo · Resend 웹훅 설정에 등록하면 반송 · 스팸 신고 · 수신거부가 발송내역과 영업정지 리스트에 자동 반영됩니다' : '웹훅 토큰을 먼저 만들어야 등록할 주소가 생깁니다', by('webhook'), testBtn('hookToken', d.webhooks ? '토큰 새로 만들기' : '웹훅 토큰 만들기'),
+            d.webhooks ? `<div class="note" style="margin-top:12px">
+              <div class="small"><b>Brevo</b> — Transactional › Settings › Webhooks (이벤트: delivered · hard bounce · soft bounce · blocked · invalid · spam · unsubscribed)</div>
+              <code class="mono small" style="display:block;word-break:break-all;margin:4px 0 10px">${esc(d.webhooks.brevo)}</code>
+              <div class="small"><b>Resend</b> — Webhooks › Add (이벤트: email.delivered · email.bounced · email.complained)</div>
+              <code class="mono small" style="display:block;word-break:break-all;margin:4px 0">${esc(d.webhooks.resend)}</code>
+              <div class="small muted" style="margin-top:8px">토큰을 새로 만들면 두 서비스에 등록한 주소도 다시 바꿔야 합니다. 반송(hard bounce) · 스팸 신고 · 수신거부는 영업정지 리스트에 자동 추가됩니다.</div></div>` : '')}
 
-          ${card('수신함', '받은편지함을 자동으로 확인해 발송한 업체의 회신·반송을 발송내역에, 공식 주소로 온 문의를 고객 관리에 반영합니다', by('inbox'))}
-          ${card('발송 중계 서버 (Cloudflare Worker)', '해외 서버(Render)에서는 메일 발송 포트가 막혀 있어, 이 중계 서버를 거쳐 발송합니다. 하이웍스는 해외 IP 접속을 받지 않아 서울 리전의 중계 서버로 수신(POP3)도 처리합니다 (Gmail 수신은 직접 접속)', by('relay'), testBtn('testRelay', '중계 경유 발송 테스트'))}
+          ${card('5. 하이웍스 (보류 — 정보만 보관)', '현재 발송 · 수신에 쓰지 않습니다. 다시 쓰려면 발송 경로를 hiworks로 바꾸고 SMTP 중계 서버가 필요합니다 (해외 IP 차단)', by('hiworks'))}
+          ${card('SMTP 중계 서버 (Cloudflare Worker · 비상 발송용)', 'API 발송에는 필요 없습니다. Render 무료 플랜은 SMTP 포트가 막혀 있어 발송 경로를 gmail · hiworks로 바꿀 때만 이 중계 서버를 거칩니다', by('relay'))}
           ${card('네이버 검색 API', 'DB수집 › 네이버 플랫폼 수집에 사용 (네이버 개발자센터 › 애플리케이션 › 검색 API)', by('naver'), testBtn('testNaver', '네이버 API 테스트'))}
           ${card('구글 시트 연동', '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', by('sheets'), testBtn('testSheet', '시트 연결 테스트'))}
 
           <div class="inline"><button class="btn btn-primary" type="submit">설정 저장</button><button class="btn" type="button" id="apiReset">저장된 API 설정 모두 지우기</button><span class="small muted" id="setMsg"></span></div>
         </form>`;
       $('#apiReset', container).onclick = async () => {
-        if (!confirm('이 화면에서 저장한 API 설정(메일 계정·비밀번호·중계 서버·네이버·시트 등)을 모두 지웁니다.\n환경변수 값, 발송 내역, 업체 DB는 지워지지 않습니다. 계속할까요?')) return;
+        if (!confirm('이 화면에서 저장한 API 설정(Brevo · Resend 키, 메일 계정 · 비밀번호, 웹훅 토큰, 중계 서버, 네이버, 시트 등)을 모두 지웁니다.\n환경변수 값, 발송 내역, 업체 DB는 지워지지 않습니다. 계속할까요?')) return;
         try { const r = await api('/settings/reset', { method: 'POST', body: {} }); toast(`저장된 API 설정을 모두 지웠습니다 (${r.cleared}개 항목)`, 'ok'); WP.setMeta(await api('/meta')); WP.refreshPill(); draw(); } catch (err) { toast(err.message, 'bad'); }
       };
 
@@ -323,9 +340,24 @@ window.WP_EXT = function (WP) {
         btn.disabled = false;
       }; };
       runTest('storeSave', async () => { const r = await api('/storage/save', { method: 'POST', body: {} }); WP.refreshPill(); toast(`보관소에 저장했습니다 (${when(r.lastSavedAt)})`, 'ok'); setTimeout(draw, 300); return ''; });
-      runTest('testMailSend', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `${providerName} 발송 로그인 성공${d.smtp.mode === 'relay' ? ' (중계 서버 경유)' : ''}`; });
-      runTest('testMailRecv', async () => { const r = await api('/settings/test-inbox', { method: 'POST', body: {} }); return `${providerName} 수신 로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
-      runTest('testRelay', async () => { if (d.smtp.mode !== 'relay') throw new Error('중계 서버 주소를 저장한 뒤 다시 눌러 주세요.'); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `중계 서버 → ${providerName} 로그인 성공`; });
+      runTest('testBrevo', async () => {
+        const r = await api('/settings/test-brevo', { method: 'POST', body: {} });
+        const sender = (r.senders || []).find(x => (x.email || '').toLowerCase() === (sm.from || '').toLowerCase());
+        const senderMsg = !r.senders || !r.senders.length ? '' : sender ? (sender.active ? ` · 발신자 ${sm.from} 인증됨` : ` · 발신자 ${sm.from} 미인증(Brevo에서 확인 필요)`) : ` · 발신자 목록에 ${sm.from} 없음 (Brevo › Senders에 추가)`;
+        return `Brevo 연결 성공 — 계정 ${r.email || ''}${r.credits != null ? ` · 남은 크레딧 ${fmt(r.credits)}` : ''}${senderMsg}`;
+      });
+      runTest('testResend', async () => {
+        const r = await api('/settings/test-resend', { method: 'POST', body: {} });
+        const dom = (sm.from || '').split('@')[1] || '';
+        const found = (r.domains || []).find(x => x.name === dom);
+        return `Resend 연결 성공 — 도메인 ${r.domains && r.domains.length ? r.domains.map(x => `${x.name}(${x.status})`).join(', ') : '없음'}${dom && !found ? ` · ${dom} 도메인을 Resend에 추가·인증해야 합니다` : found && found.status !== 'verified' ? ` · ${dom} 인증 미완료` : ''}`;
+      });
+      runTest('testInbox', async () => { const r = await api('/settings/test-inbox', { method: 'POST', body: {} }); return `Gmail 수신 로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
+      runTest('testGmailSend', async () => { const r = await api('/settings/test-gmail-send', { method: 'POST', body: {} }); return r.message || `Gmail 발송 로그인 성공${r.mode === 'relay' ? ' (중계 서버 경유)' : ''}`; });
+      runTest('hookToken', async () => {
+        if (d.webhooks && !confirm('웹훅 토큰을 새로 만들면 Brevo · Resend에 등록한 웹훅 주소도 다시 바꿔야 합니다. 계속할까요?')) return '취소했습니다.';
+        await api('/settings/webhook-token', { method: 'POST', body: {} }); setTimeout(draw, 300); return '토큰을 만들었습니다. 아래 주소를 Brevo · Resend에 등록하세요.';
+      });
       runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(x => x.name).join(', ')})`; });
       runTest('testSheet', async () => { const a = await api('/settings/test-sheet', { method: 'POST', body: { which: 'blocked' } }); const b = await api('/settings/test-sheet', { method: 'POST', body: { which: 'advertisers' } }); return `영업정지 시트 ${fmt(a.rows)}행 · 기광고주 시트 ${fmt(b.rows)}행 읽기 성공`; });
     };

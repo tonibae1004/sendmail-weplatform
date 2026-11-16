@@ -243,9 +243,11 @@ router.get('/documents/:id/download', (req, res) => {
 // ---------- 메일 발송 ----------
 router.get('/mail/smtp', (req, res) => res.json(mailer.smtpStatus()));
 router.post('/mail/smtp/verify', wrap(async (req, res) => {
-  await mailer.verifySmtp();
-  res.json({ ok: true });
+  const r = await mailer.verifySmtp();
+  res.json({ ok: true, ...(r || {}) });
 }));
+// 오늘 발송 한도 사용량 (Brevo · Resend) 과 예약 대기 건수
+router.get('/mail/quota', (req, res) => res.json(mailer.quotaStatus()));
 
 // 수신 대상 미리보기: 업종/직접입력/기광고주 조합 -> 제외 적용 결과
 function buildRecipients(b) {
@@ -376,20 +378,30 @@ router.post('/mail/send', wrap(async (req, res) => {
   const result = mailer.createCampaign({
     kind, industry: b.industry || (document ? document.industry : ''), document,
     senderName: b.senderName, senderEmail: b.senderEmail, subject: b.subject, body: b.body,
-    recipients, excludeAdvertisers: !!b.excludeAdvertisers,
+    recipients, excludeAdvertisers: !!b.excludeAdvertisers, adMark: !!b.adMark,
   });
   if (result.total === 0) return res.status(400).json({ error: '제외 처리 후 발송 가능한 대상이 없습니다.', ...result });
   mailer.runCampaign(result.id);
-  res.json(result);
+  res.json({ ...result, quota: mailer.quotaStatus() });
 }));
 
 router.post('/mail/test', wrap(async (req, res) => {
   const b = req.body || {};
   if (!b.to) return res.status(400).json({ error: '테스트 수신 주소를 입력해 주세요.' });
   const document = b.documentId ? db.prepare('SELECT * FROM documents WHERE id = ?').get(b.documentId) : null;
-  await mailer.sendTestMail({ to: b.to, subject: b.subject || '(제목 없음)', body: b.body || '', document, senderName: b.senderName });
-  res.json({ ok: true });
+  const r = await mailer.sendTestMail({ to: b.to, subject: b.subject || '(제목 없음)', body: b.body || '', document, senderName: b.senderName, adMark: !!b.adMark, via: b.via });
+  res.json({ ok: true, ...r });
 }));
+
+// 본문 미리보기: 치환·자료 링크·하단 문구가 들어간 실제 HTML
+router.post('/mail/render', (req, res) => {
+  const b = req.body || {};
+  const document = b.documentId ? db.prepare('SELECT * FROM documents WHERE id = ?').get(b.documentId) : null;
+  const mc = mailer.mailConfig();
+  const c = mailer.buildContent({ subject: b.subject || '', body: b.body || '', sender_name: b.senderName || mc.fromName, ad_mark: b.adMark ? 1 : 0 },
+    { id: 0, email: 'sample@example.com', company_name: b.sampleCompany || '예시브랜드', contact_name: b.sampleContact || '김담당', industry: b.industry || '' }, document, mc);
+  res.json(c);
+});
 
 router.get('/mail/campaigns', (req, res) => {
   const { kind = '' } = req.query;
@@ -406,6 +418,12 @@ router.post('/mail/campaigns/:id/retry', (req, res) => {
   db.prepare("UPDATE campaigns SET failed = 0, status = 'queued' WHERE id = ?").run(req.params.id);
   mailer.runCampaign(Number(req.params.id));
   res.json({ ok: true });
+});
+// 예약 건을 지금 바로 발송 (오늘 남은 한도 안에서 나가고, 넘치는 건은 다시 예약된다)
+router.post('/mail/campaigns/:id/run-now', (req, res) => {
+  const n = db.prepare("UPDATE sends SET status='queued', scheduled_at=NULL WHERE campaign_id = ? AND status='scheduled'").run(req.params.id).changes;
+  if (n) mailer.runCampaign(Number(req.params.id));
+  res.json({ ok: true, queued: n });
 });
 router.delete('/mail/campaigns/:id', (req, res) => {
   db.prepare('DELETE FROM campaigns WHERE id = ?').run(req.params.id);
@@ -428,7 +446,7 @@ router.post('/mail/sends/bulk-status', (req, res) => {
   res.json({ ok: true, updated: ids.length });
 });
 router.get('/mail/campaigns/:id/export', (req, res) => {
-  const rows = db.prepare('SELECT company_name AS 업체명, email AS 이메일, industry AS 업종, status AS 발송상태, error AS 비고, reply_status AS 회신상태, reply_memo AS 회신메모, sent_at AS 발송시각 FROM sends WHERE campaign_id = ? ORDER BY id').all(req.params.id);
+  const rows = db.prepare('SELECT company_name AS 업체명, contact_name AS 담당자, email AS 이메일, industry AS 업종, status AS 발송상태, provider AS 발송사, error AS 비고, reply_status AS 회신상태, reply_memo AS 회신메모, sent_at AS 발송시각, delivered_at AS 전달확인, opened_at AS 자료열람, scheduled_at AS 예약시각 FROM sends WHERE campaign_id = ? ORDER BY id').all(req.params.id);
   const buf = toWorkbookBuffer(rows, '발송내역');
   res.setHeader('Content-Disposition', `attachment; filename="campaign_${req.params.id}.xlsx"`);
   res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(buf);
@@ -587,9 +605,30 @@ router.delete('/inquiries/:id', (req, res) => { db.prepare('DELETE FROM inquirie
 
 // ---------- 관리: API / 연동 설정 ----------
 const SETTING_FIELDS = [
-  { key: 'NAVER_CLIENT_ID', group: 'naver', label: '네이버 Client ID', secret: false },
-  { key: 'NAVER_CLIENT_SECRET', group: 'naver', label: '네이버 Client Secret', secret: true },
-  { key: 'MAIL_PROVIDER', group: 'provider', label: '사용할 메일 계정 (hiworks 또는 gmail)', secret: false, def: 'gmail' },
+  // 발송 경로
+  { key: 'MAIL_PROVIDER', group: 'provider', label: '발송 경로 (api = Brevo+Resend · gmail = Gmail SMTP 비상용 · hiworks = 보류)', secret: false, def: 'api' },
+  // 주 발송: Brevo · Resend (HTTPS API)
+  { key: 'BREVO_API_KEY', group: 'api', label: 'Brevo API 키 (xkeysib-…)', secret: true },
+  { key: 'BREVO_DAILY_LIMIT', group: 'api', label: 'Brevo 하루 발송 한도 (무료 300)', secret: false, def: '300' },
+  { key: 'RESEND_API_KEY', group: 'api', label: 'Resend API 키 (re_…)', secret: true },
+  { key: 'RESEND_DAILY_LIMIT', group: 'api', label: 'Resend 하루 발송 한도 (무료 100)', secret: false, def: '100' },
+  { key: 'MAIL_SCHEDULE_HOUR', group: 'api', label: '한도 초과분을 다음 날 보내는 시각 (0~23시)', secret: false, def: '9' },
+  { key: 'MAIL_DRY_RUN', group: 'api', label: '모의 발송 (true면 실제로 보내지 않고 성공 처리 — 화면·흐름 점검용)', secret: false, def: 'false' },
+  // 발송 정보 (모든 경로 공통)
+  { key: 'MAIL_FROM', group: 'mail', label: '공식 발송 주소 (도메인 인증된 주소)', secret: false, def: 'contact@weplatform.kr' },
+  { key: 'MAIL_FROM_NAME', group: 'mail', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
+  { key: 'MAIL_REPLY_TO', group: 'mail', label: '회신 받을 주소 (비우면 발송 주소)', secret: false, def: 'contact@weplatform.kr' },
+  { key: 'PUBLIC_URL', group: 'mail', label: '사이트 공개 주소 (자료 링크 · 수신거부 링크에 사용)', secret: false, def: 'https://sendmail.weplatform.kr' },
+  { key: 'MAIL_FOOTER', group: 'mail', label: '메일 하단 발신자 정보 (정보통신망법: 상호 · 연락처 · 주소)', secret: false, def: '위플랫폼 (Weplatform) · contact@weplatform.kr · https://weplatform.net' },
+  // 수신: Gmail IMAP (하이웍스 contact@ → Gmail 자동 전달) + Gmail SMTP 보조 발송
+  { key: 'INBOX_PROVIDER', group: 'inbox', label: '회신 받은편지함 (gmail 또는 hiworks)', secret: false, def: 'gmail' },
+  { key: 'GMAIL_USER', group: 'gmail', label: 'Gmail 계정 (수신 IMAP · 보조 발송)', secret: false },
+  { key: 'GMAIL_APP_PASSWORD', group: 'gmail', label: 'Gmail 앱 비밀번호 (16자리)', secret: true },
+  { key: 'INBOX_POLL_MINUTES', group: 'inbox', label: '자동 수신 확인 간격 (분, 0이면 끔)', secret: false, def: '5' },
+  { key: 'INBOX_STORE_ALL', group: 'inbox', label: '회신·반송·문의 외의 받은 메일도 수신함에 기록 (true / false)', secret: false, def: 'false' },
+  // 웹훅
+  { key: 'WEBHOOK_TOKEN', group: 'webhook', label: '웹훅 비밀 토큰 (Brevo·Resend 웹훅 주소의 ?token= 값)', secret: true },
+  // 하이웍스 (보류: 정보만 보관)
   { key: 'SMTP_HOST', group: 'hiworks', label: '보내는 서버 (SMTP)', secret: false, def: 'smtps.hiworks.com' },
   { key: 'SMTP_PORT', group: 'hiworks', label: 'SMTP 포트', secret: false, def: '465' },
   { key: 'SMTP_SECURE', group: 'hiworks', label: 'SSL/TLS 사용 (true/false)', secret: false, def: 'true' },
@@ -599,17 +638,14 @@ const SETTING_FIELDS = [
   { key: 'POP3_PORT', group: 'hiworks', label: 'POP3 포트 (SSL)', secret: false, def: '995' },
   { key: 'POP3_USER', group: 'hiworks', label: '수신 아이디 (비우면 위 로그인 아이디 사용)', secret: false },
   { key: 'POP3_PASS', group: 'hiworks', label: '수신 비밀번호 (비우면 위 비밀번호 사용)', secret: true },
-  { key: 'GMAIL_USER', group: 'gmail', label: 'Gmail 계정 (발신 · 수신)', secret: false },
-  { key: 'GMAIL_APP_PASSWORD', group: 'gmail', label: 'Gmail 앱 비밀번호 (16자리)', secret: true },
-  { key: 'MAIL_FROM', group: 'mail', label: '공식 발송 메일 주소 (수신자에게 보이는 보낸 사람 주소, 비우면 로그인 계정)', secret: false },
-  { key: 'MAIL_FROM_NAME', group: 'mail', label: '발송자 표시 이름', secret: false, def: '위플랫폼' },
-  { key: 'MAIL_REPLY_TO', group: 'mail', label: '회신 받을 주소 (비우면 Gmail은 Gmail 계정, 하이웍스는 보낸 사람 주소)', secret: false },
-  { key: 'MAIL_CONCURRENCY', group: 'mail', label: '동시 접속 수 (1~10, 많을수록 빠름. 비우면 Gmail 8 · 하이웍스 2)', secret: false },
-  { key: 'MAIL_SEND_INTERVAL_MS', group: 'mail', label: '발송 간격 (ms, 중계 서버 없이 직접 접속할 때만 사용)', secret: false, def: '200' },
-  { key: 'INBOX_POLL_MINUTES', group: 'inbox', label: '자동 수신 확인 간격 (분, 0이면 끔)', secret: false, def: '5' },
-  { key: 'INBOX_STORE_ALL', group: 'inbox', label: '회신·반송·문의 외의 받은 메일도 수신함에 기록 (true / false)', secret: false, def: 'false' },
-  { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (비우면 메일 서버에 직접 접속)', secret: false, def: 'https://weplatform-mail-relay.<계정>.workers.dev' },
+  // Gmail SMTP 보조 발송용 (Render에서는 중계 Worker 필요)
+  { key: 'MAIL_CONCURRENCY', group: 'relay', label: 'SMTP 동시 접속 수 (1~10)', secret: false, def: '8' },
+  { key: 'MAIL_SEND_INTERVAL_MS', group: 'relay', label: 'SMTP 발송 간격 (ms, 직접 접속할 때만)', secret: false, def: '200' },
+  { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (Gmail·하이웍스 SMTP용. API 발송에는 불필요)', secret: false },
   { key: 'MAIL_RELAY_SECRET', group: 'relay', label: '중계 비밀키 (Worker의 RELAY_SECRET과 동일)', secret: true },
+  // 그 외 연동
+  { key: 'NAVER_CLIENT_ID', group: 'naver', label: '네이버 Client ID', secret: false },
+  { key: 'NAVER_CLIENT_SECRET', group: 'naver', label: '네이버 Client Secret', secret: true },
   { key: 'BLOCKED_SHEET_CSV', group: 'sheets', label: '영업정지 리스트 시트 CSV URL', secret: false },
   { key: 'ADVERTISER_SHEET_CSV', group: 'sheets', label: '기광고주 시트 CSV URL', secret: false },
 ];
@@ -624,8 +660,26 @@ router.get('/settings', (req, res) => {
     const source = (dbv !== null && dbv !== '') ? 'db' : (envv ? 'env' : 'none');
     return { ...f, value: f.secret ? maskValue(effective) : effective, set: !!effective, source };
   });
-  res.json({ fields: out, mask: MASK, smtp: mailer.smtpStatus() });
+  const st = mailer.mailStatus();
+  const hooks = require('../services/webhooks');
+  res.json({ fields: out, mask: MASK, smtp: st, inbox: inbox.inboxStatus(), webhooks: hooks.webhookToken() ? { brevo: `${st.publicUrl}/api/webhooks/brevo?token=${hooks.webhookToken()}`, resend: `${st.publicUrl}/api/webhooks/resend?token=${hooks.webhookToken()}` } : null });
 });
+
+// 웹훅 토큰 새로 만들기 (Brevo·Resend 대시보드의 웹훅 주소도 함께 바꿔야 한다)
+router.post('/settings/webhook-token', (req, res) => {
+  const token = crypto.randomBytes(18).toString('base64url');
+  setSetting('WEBHOOK_TOKEN', token);
+  res.json({ ok: true });
+});
+
+router.post('/settings/test-brevo', wrap(async (req, res) => res.json({ ok: true, ...(await mailer.verifyProvider('brevo')) })));
+router.post('/settings/test-resend', wrap(async (req, res) => res.json({ ok: true, ...(await mailer.verifyProvider('resend')) })));
+router.post('/settings/test-gmail-send', wrap(async (req, res) => {
+  const SMTP = mailer.smtpConfig();
+  if (!SMTP.user || !SMTP.pass) throw new Error('Gmail 계정과 앱 비밀번호를 먼저 저장해 주세요.');
+  await mailer.verifyProvider('gmail');
+  res.json({ ok: true, mode: SMTP.relayUrl ? 'relay' : 'direct' });
+}));
 
 // API 관리에 저장된 값을 모두 지운다 (화면에서 저장한 값만 지워지며 환경변수·발송 내역·업체 DB는 그대로).
 // seed: 지운 뒤 채워 둘 값 (비밀번호는 넣지 않는다)
@@ -699,7 +753,7 @@ router.post('/storage/save', wrap(async (req, res) => {
 
 // ---------- 백업 / 복원 ----------
 router.get('/backup', (req, res) => {
-  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates'];
+  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates', 'inbox'];
   const out = { exported_at: new Date().toISOString(), tables: {} };
   for (const t of tables) out.tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
   res.setHeader('Content-Disposition', `attachment; filename="weplatform_backup_${new Date().toISOString().slice(0, 10)}.json"`);
@@ -708,14 +762,17 @@ router.get('/backup', (req, res) => {
 router.post('/restore', memUpload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: '백업 파일을 첨부해 주세요.' });
   const data = JSON.parse(req.file.buffer.toString('utf8'));
-  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates'];
+  const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates', 'inbox'];
   let restored = 0;
   db.prepare('BEGIN').run();
   try {
     for (const t of tables) {
       const rows = (data.tables && data.tables[t]) || [];
       if (!rows.length) continue;
-      const cols = Object.keys(rows[0]);
+      // 예전 사이트(weplatform-sales) 백업에는 없는 컬럼이 있을 수 있으므로, 이 DB에 있는 컬럼만 넣는다
+      const have = new Set(db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name));
+      const cols = Object.keys(rows[0]).filter((c) => have.has(c));
+      if (!cols.length) continue;
       const stmt = db.prepare(`INSERT OR REPLACE INTO ${t}(${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`);
       for (const r of rows) { stmt.run(...cols.map(c => r[c])); restored++; }
     }
