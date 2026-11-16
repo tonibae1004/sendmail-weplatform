@@ -304,8 +304,12 @@ window.WP_EXT = function (WP) {
           ${card('네이버 검색 API', 'DB수집 › 네이버 플랫폼 수집에 사용 (네이버 개발자센터 › 애플리케이션 › 검색 API)', by('naver'), testBtn('testNaver', '네이버 API 테스트'))}
           ${card('구글 시트 연동', '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', by('sheets'), testBtn('testSheet', '시트 연결 테스트'))}
 
-          <div class="inline"><button class="btn btn-primary" type="submit">설정 저장</button><span class="small muted" id="setMsg"></span></div>
+          <div class="inline"><button class="btn btn-primary" type="submit">설정 저장</button><button class="btn" type="button" id="apiReset">저장된 API 설정 모두 지우기</button><span class="small muted" id="setMsg"></span></div>
         </form>`;
+      $('#apiReset', container).onclick = async () => {
+        if (!confirm('이 화면에서 저장한 API 설정(메일 계정·비밀번호·중계 서버·네이버·시트 등)을 모두 지웁니다.\n환경변수 값, 발송 내역, 업체 DB는 지워지지 않습니다. 계속할까요?')) return;
+        try { const r = await api('/settings/reset', { method: 'POST', body: {} }); toast(`저장된 API 설정을 모두 지웠습니다 (${r.cleared}개 항목)`, 'ok'); WP.setMeta(await api('/meta')); WP.refreshPill(); draw(); } catch (err) { toast(err.message, 'bad'); }
+      };
 
       $('#setForm', container).onsubmit = async (e) => {
         e.preventDefault();

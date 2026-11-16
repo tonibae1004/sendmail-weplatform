@@ -2,11 +2,24 @@ require('dotenv').config();
 const express = require('express');
 const cookieSession = require('cookie-session');
 const path = require('path');
-const { db, DATA_DIR, normalizeEmail } = require('./src/db');
+const { db, DATA_DIR, normalizeEmail, getSetting, setSetting } = require('./src/db');
 const { checkLogin, requireAuth } = require('./src/auth');
 const api = require('./src/routes/api');
 const { seedIfEmpty } = require('./scripts/seed');
 const persist = require('./src/services/persist');
+
+// 2026-11-16 메일 계정 교체: 예전에 화면(관리 › API 관리)에서 저장한 값을 한 번만 모두 지우고,
+// 새 Gmail 계정 주소와 공식 발송 주소만 채워 둔다. 앱 비밀번호는 코드에 두지 않고 화면에서 직접 입력한다.
+if (!getSetting('API_RESET_20261116')) {
+  api.resetApiSettings({
+    MAIL_PROVIDER: 'gmail',
+    GMAIL_USER: 'weplatform0@gmail.com',
+    MAIL_FROM: 'contact@weplatform.kr',
+    MAIL_REPLY_TO: 'contact@weplatform.kr',
+  });
+  setSetting('API_RESET_20261116', new Date().toISOString());
+  console.log('[settings] API 관리 저장값을 초기화하고 새 Gmail 계정 주소를 적용했습니다.');
+}
 
 const app = express();
 app.set('trust proxy', 1);

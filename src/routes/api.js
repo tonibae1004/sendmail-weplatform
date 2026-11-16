@@ -627,6 +627,20 @@ router.get('/settings', (req, res) => {
   res.json({ fields: out, mask: MASK, smtp: mailer.smtpStatus() });
 });
 
+// API 관리에 저장된 값을 모두 지운다 (화면에서 저장한 값만 지워지며 환경변수·발송 내역·업체 DB는 그대로).
+// seed: 지운 뒤 채워 둘 값 (비밀번호는 넣지 않는다)
+function resetApiSettings(seed = {}) {
+  const keys = [...SETTING_FIELDS.map((f) => f.key), 'GMAIL_IMAP_STATE', 'INBOX_LAST_CHECK', 'INBOX_LAST_RESULT'];
+  for (const k of keys) deleteSetting(k);
+  for (const [k, v] of Object.entries(seed)) setSetting(k, v);
+  return keys.length;
+}
+router.resetApiSettings = resetApiSettings;
+router.post('/settings/reset', (req, res) => {
+  const n = resetApiSettings();
+  res.json({ ok: true, cleared: n });
+});
+
 router.put('/settings', (req, res) => {
   const b = req.body || {};
   const saved = [];
