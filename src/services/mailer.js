@@ -44,6 +44,9 @@ function smtpConfig() {
 }
 
 const RELAY_CONNECT_RETRIES = 8;
+// 마지막 중계 서버 호출의 소요 시간 (진단용: /healthz에 표시). 접속·로그인·발송 단계별 시간은 Worker가 알려준다.
+let lastRelayCall = null;
+const lastRelay = () => lastRelayCall;
 
 // 메일을 raw MIME으로만 만들어 주는 nodemailer 빌더 (실제 전송 없음)
 const mimeBuilder = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows' });
@@ -54,10 +57,15 @@ function relaySender(SMTP) {
   // 연결 단계 실패(Worker가 서울 밖에서 실행된 경우)는 아무것도 전송되지 않은 상태이므로 안전하게 재시도
   async function call(pathname, extraHeaders, body) {
     let lastErr;
+    const t0 = Date.now();
+    const note = (attempt, ok, data, err) => {
+      lastRelayCall = { at: new Date().toISOString(), route: pathname, attempts: attempt, ms: Date.now() - t0, ok, timing: (data && data.timing) || null, error: err ? String(err.message || err).slice(0, 160) : '' };
+    };
     for (let attempt = 1; attempt <= RELAY_CONNECT_RETRIES; attempt++) {
-      try { return await callOnce(pathname, extraHeaders, body); }
-      catch (e) { lastErr = e; if (e.relay !== 'connect') throw e; await new Promise((r) => setTimeout(r, 300)); }
+      try { const data = await callOnce(pathname, extraHeaders, body); note(attempt, true, data); return data; }
+      catch (e) { lastErr = e; if (e.relay !== 'connect') { note(attempt, false, null, e); throw e; } await new Promise((r) => setTimeout(r, 300)); }
     }
+    note(RELAY_CONNECT_RETRIES, false, null, lastErr);
     throw lastErr;
   }
   async function callOnce(pathname, extraHeaders, body) {
@@ -509,4 +517,4 @@ async function sendTestMailInner(t, SMTP, vars, { to, subject, body, document, s
   });
 }
 
-module.exports = { smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig, explainSmtpError, mailProvider, applyTemplate, mailVars };
+module.exports = { lastRelay, smtpStatus, verifySmtp, createCampaign, runCampaign, sendTestMail, smtpConfig, explainSmtpError, mailProvider, applyTemplate, mailVars };

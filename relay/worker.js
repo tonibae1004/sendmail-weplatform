@@ -93,6 +93,8 @@ class Smtp {
 async function openSession({ host, port, user, pass, ehlo, plaintext }) {
   const implicitTls = port === 465;
   const secureTransport = plaintext ? 'off' : (implicitTls ? 'on' : 'starttls');
+  const t0 = Date.now();
+  const timing = {};
   let socket;
   try {
     socket = connect({ hostname: host, port }, { secureTransport, allowHalfOpen: false });
@@ -101,9 +103,12 @@ async function openSession({ host, port, user, pass, ehlo, plaintext }) {
     if (e instanceof SmtpError) throw e;
     throw new SmtpError('connect', `${host}:${port} 연결 실패: ${e.message}`);
   }
+  timing.connectMs = Date.now() - t0;
   let smtp = new Smtp(socket);
   await smtp.expect('greeting', [2]);
+  timing.greetingMs = Date.now() - t0;
   await smtp.cmd(`EHLO ${ehlo}`, 'ehlo');
+  timing.helloMs = Date.now() - t0;
   if (secureTransport === 'starttls') {
     await smtp.cmd('STARTTLS', 'starttls');
     smtp.release();
@@ -114,7 +119,8 @@ async function openSession({ host, port, user, pass, ehlo, plaintext }) {
   // AUTH PLAIN: base64("\0" + user + "\0" + pass) — user/pass는 UTF-8 바이트 그대로
   const token = btoa('\u0000' + user + '\u0000' + pass);
   await smtp.cmd(`AUTH PLAIN ${token}`, 'auth');
-  return { smtp, socket };
+  timing.authMs = Date.now() - t0;
+  return { smtp, socket, timing };
 }
 
 async function closeSession(session) {
@@ -144,8 +150,9 @@ function readTarget(request, env, kind = 'smtp') {
 async function handleVerify(request, env) {
   const target = readTarget(request, env);
   const session = await openSession(target);
+  const timing = session.timing;
   await closeSession(session);
-  return json({ ok: true });
+  return json({ ok: true, timing });
 }
 
 async function handleSend(request, env) {
@@ -243,17 +250,21 @@ async function handleSendBatch(request, env) {
 
   let session;
   const results = [];
+  let timing = null;
   try {
     session = await openSession(target);
+    timing = { ...session.timing };
+    const t1 = Date.now();
     for (const m of messages) {
       const r = await sendOne(session.smtp, from, m, shared);
       results.push(r);
       if (r.stop) break;
     }
+    timing.sendMs = Date.now() - t1;
   } finally {
     await closeSession(session);
   }
-  return json({ ok: true, results });
+  return json({ ok: true, results, timing });
 }
 
 // ---------------------------------------------------------------------------

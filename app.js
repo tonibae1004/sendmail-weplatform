@@ -57,6 +57,7 @@ app.get('/healthz', (req, res) => {
     mail = { provider: m.provider, mode: m.relayUrl ? 'relay' : 'direct', account: !!(m.user && m.pass), relaySecret: !!m.relaySecret };
     mail.fromDomain = String(m.from || '').split('@')[1] || '';          // 주소 전체는 노출하지 않고 도메인만 알린다
     mail.replyToDomain = String(m.replyTo || '').split('@')[1] || '';
+    mail.lastRelay = require('./src/services/mailer').lastRelay();       // 마지막 중계 호출 소요 시간(진단용, 개인정보 없음)
     mail.naver =!!(require('./src/db').getConfig('NAVER_CLIENT_ID') && require('./src/db').getConfig('NAVER_CLIENT_SECRET'));
   } catch { /* noop */ }
   let inbox = null;
