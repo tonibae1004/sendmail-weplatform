@@ -253,6 +253,8 @@ window.WP_EXT = function (WP) {
       const card = (title, sub, fields, tests = '', help = '') => `
         <div class="card"><div class="card-head"><div><h2>${title}</h2><div class="sub">${sub}</div></div><div class="inline">${tests}</div></div>${help}<div class="form-row">${fields.map(input).join('')}</div></div>`;
       const rewritten = d.smtp.user && d.smtp.from && d.smtp.from.toLowerCase() !== d.smtp.user.toLowerCase();
+      const hiworks = d.smtp.provider === 'hiworks';
+      const providerName = hiworks ? '하이웍스' : 'Gmail';
 
       container.innerHTML = `
         <div class="note">여기서 저장한 값은 환경변수보다 <b>우선</b> 적용되며 바로 반영됩니다. 비워 두면 Render 환경변수 값으로 돌아갑니다. 비밀 값은 가려서 표시되며, 바꾸려면 새 값을 입력하세요.<br>
@@ -269,22 +271,36 @@ window.WP_EXT = function (WP) {
             : `<div class="note warn" style="margin-top:12px">데이터 보관이 꺼져 있습니다. ${esc(st.error || '환경변수 DATA_STORE_KEY가 설정되지 않았습니다 (로컬 개발 환경에서는 꺼져 있는 것이 정상입니다).')}<br>이 상태에서는 서버가 다시 켜질 때 데이터가 사라집니다.</div>`}
         </div>
         <form id="setForm">
-          ${card('Gmail 계정 (발신 · 수신)', `보내는 서버 smtp.gmail.com : 465 (SSL) · 받는 서버 imap.gmail.com : 993 (SSL) · 현재 계정 <b>${esc(d.smtp.user || '미설정')}</b>`, by('gmail'),
-            testBtn('testGmailSend', '발송 연결 테스트') + testBtn('testGmailRecv', '수신 연결 테스트'), `
+          ${card('사용할 메일 계정', `발신 · 수신에 쓰는 계정을 고릅니다. 현재 사용 중: <b>${hiworks ? '하이웍스' : 'Gmail'}</b> (${esc(d.smtp.user || '미설정')})`, by('provider'), '',
+            `<div class="note" style="margin-top:12px">칸에 <b>hiworks</b> 또는 <b>gmail</b>을 적고 저장하세요. 선택한 계정으로 메일 발송과 받은편지함 확인(회신 · 문의 · 반송)이 모두 이루어지며, 다른 계정은 사용하지 않습니다.</div>`)}
+
+          ${card('하이웍스 계정 (발신 · 수신)', `보내는 서버 smtps.hiworks.com : 465 (SSL) · 받는 서버 pop3s.hiworks.com : 995 (SSL, POP3)${hiworks ? '' : ' · <b>현재 사용 안 함</b>'}`, by('hiworks'),
+            hiworks ? testBtn('testMailSend', '발송 연결 테스트') + testBtn('testMailRecv', '수신 연결 테스트') : '', `
             <div class="note" style="margin-top:12px">
               <ul style="margin:0 0 0 18px;padding:0;line-height:1.8">
-                <li>메일 발송과 수신 모두 이 Gmail 계정 하나로 처리합니다.</li>
+                <li>로그인 아이디는 하이웍스 <b>계정 전체 주소</b>(예: hun1878@weplatform.kr)이고, 수신자에게 보이는 공식 발송 주소(contact@weplatform.kr)는 아래 발송 정보에서 따로 정합니다.</li>
+                <li>하이웍스 메일 › 환경설정에서 <b>POP3/SMTP 설정을 "사용"</b>으로 켜 두어야 하고, 전용(자동발송) 비밀번호가 있는 계정은 그 비밀번호를 입력합니다.</li>
+                <li>하이웍스는 해외 IP 접속을 받지 않아, Render(해외)에서는 아래 중계 서버(서울 리전)를 거쳐 발송 · 수신합니다.</li>
+                <li>공식 주소(contact@)로 온 문의는 수신함과 <a href="#/manage/inquiries">고객 관리</a>에 자동 등록됩니다.</li>
+              </ul>
+            </div>`)}
+
+          ${card('Gmail 계정 (발신 · 수신)', `보내는 서버 smtp.gmail.com : 465 (SSL) · 받는 서버 imap.gmail.com : 993 (SSL) · 계정 <b>${esc(d.smtp.provider === 'gmail' ? (d.smtp.user || '미설정') : '미사용')}</b>${hiworks ? ' · <b>현재 사용 안 함</b>' : ''}`, by('gmail'),
+            hiworks ? '' : testBtn('testMailSend', '발송 연결 테스트') + testBtn('testMailRecv', '수신 연결 테스트'), `
+            <div class="note" style="margin-top:12px">
+              <ul style="margin:0 0 0 18px;padding:0;line-height:1.8">
                 <li>비밀번호 칸에는 Google 계정 비밀번호가 아니라 <b>16자리 앱 비밀번호</b>를 넣습니다 (2단계 인증이 켜진 계정에서 발급).</li>
                 <li>일반 Gmail 계정은 하루 약 500통까지 발송할 수 있습니다.</li>
               </ul>
             </div>`)}
 
           ${card('발송 정보', `수신자에게 보이는 보낸 사람: <b>${esc(d.smtp.fromName || '위플랫폼')} &lt;${esc(rewritten ? d.smtp.user : (d.smtp.from || d.smtp.user || '-'))}&gt;</b>${d.smtp.replyTo ? ` · 회신 수신 ${esc(d.smtp.replyTo)}` : ''}`, by('mail'), '',
-            (rewritten ? `<div class="note warn" style="margin-top:12px">보낸 사람 주소가 Gmail 계정(${esc(d.smtp.user)})과 다릅니다. Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보내므로, 수신자에게는 Gmail 주소가 표시됩니다. 이 칸을 비우면 Gmail 주소로 그대로 발송합니다.</div>` : '') +
-              (d.smtp.replyTo && d.smtp.replyTo.toLowerCase() !== (d.smtp.user || '').toLowerCase() ? `<div class="note" style="margin-top:12px">수신자의 답장은 <b>${esc(d.smtp.replyTo)}</b>(으)로 갑니다. 사이트가 회신을 자동으로 체크하려면 이 주소로 온 메일이 <b>Gmail 계정(${esc(d.smtp.user || '')}) 받은편지함으로 전달(포워딩)</b>되도록 메일 서비스에서 설정해 두어야 하며, Gmail에서는 이 주소로 온 메일이 스팸함으로 가지 않게 필터를 만들어 두세요.</div>` : ''))}
+            (rewritten && !hiworks ? `<div class="note warn" style="margin-top:12px">보낸 사람 주소가 Gmail 계정(${esc(d.smtp.user)})과 다릅니다. Gmail은 계정에 등록되지 않은 주소를 계정 주소로 바꿔 보내므로, 수신자에게는 Gmail 주소가 표시됩니다. 이 칸을 비우면 Gmail 주소로 그대로 발송합니다.</div>` : '') +
+              (!hiworks && d.smtp.replyTo && d.smtp.replyTo.toLowerCase() !== (d.smtp.user || '').toLowerCase() ? `<div class="note" style="margin-top:12px">수신자의 답장은 <b>${esc(d.smtp.replyTo)}</b>(으)로 갑니다. 사이트가 회신을 자동으로 체크하려면 이 주소로 온 메일이 <b>Gmail 계정(${esc(d.smtp.user || '')}) 받은편지함으로 전달(포워딩)</b>되도록 메일 서비스에서 설정해 두어야 하며, Gmail에서는 이 주소로 온 메일이 스팸함으로 가지 않게 필터를 만들어 두세요.</div>` : '') +
+              (hiworks ? `<div class="note" style="margin-top:12px">하이웍스 계정으로 받은 메일 중 <b>${esc(d.smtp.from || d.smtp.user || '공식 주소')}</b>(으)로 온 메일이 수신함으로 읽혀, 발송한 업체의 회신은 발송내역에, 그 밖의 문의는 고객 관리에 자동 등록됩니다.</div>` : ''))}
 
-          ${card('수신함', '받은편지함을 자동으로 확인해 발송한 업체의 회신·반송을 발송내역에 반영합니다', by('inbox'))}
-          ${card('발송 중계 서버 (Cloudflare Worker)', '해외 서버(Render)에서는 메일 발송 포트가 막혀 있어, 이 중계 서버를 거쳐 Gmail로 발송합니다 (수신은 직접 접속)', by('relay'), testBtn('testRelay', '중계 경유 발송 테스트'))}
+          ${card('수신함', '받은편지함을 자동으로 확인해 발송한 업체의 회신·반송을 발송내역에, 공식 주소로 온 문의를 고객 관리에 반영합니다', by('inbox'))}
+          ${card('발송 중계 서버 (Cloudflare Worker)', '해외 서버(Render)에서는 메일 발송 포트가 막혀 있어, 이 중계 서버를 거쳐 발송합니다. 하이웍스는 해외 IP 접속을 받지 않아 서울 리전의 중계 서버로 수신(POP3)도 처리합니다 (Gmail 수신은 직접 접속)', by('relay'), testBtn('testRelay', '중계 경유 발송 테스트'))}
           ${card('네이버 검색 API', 'DB수집 › 네이버 플랫폼 수집에 사용 (네이버 개발자센터 › 애플리케이션 › 검색 API)', by('naver'), testBtn('testNaver', '네이버 API 테스트'))}
           ${card('구글 시트 연동', '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', by('sheets'), testBtn('testSheet', '시트 연결 테스트'))}
 
@@ -303,9 +319,9 @@ window.WP_EXT = function (WP) {
         btn.disabled = false;
       }; };
       runTest('storeSave', async () => { const r = await api('/storage/save', { method: 'POST', body: {} }); WP.refreshPill(); toast(`보관소에 저장했습니다 (${when(r.lastSavedAt)})`, 'ok'); setTimeout(draw, 300); return ''; });
-      runTest('testGmailSend', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `Gmail 발송 로그인 성공${d.smtp.mode === 'relay' ? ' (중계 서버 경유)' : ''}`; });
-      runTest('testGmailRecv', async () => { const r = await api('/settings/test-inbox', { method: 'POST', body: {} }); return `Gmail 수신 로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
-      runTest('testRelay', async () => { if (d.smtp.mode !== 'relay') throw new Error('중계 서버 주소를 저장한 뒤 다시 눌러 주세요.'); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return '중계 서버 → Gmail 로그인 성공'; });
+      runTest('testMailSend', async () => { await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `${providerName} 발송 로그인 성공${d.smtp.mode === 'relay' ? ' (중계 서버 경유)' : ''}`; });
+      runTest('testMailRecv', async () => { const r = await api('/settings/test-inbox', { method: 'POST', body: {} }); return `${providerName} 수신 로그인 성공 — 받은편지함 ${fmt(r.count)}통`; });
+      runTest('testRelay', async () => { if (d.smtp.mode !== 'relay') throw new Error('중계 서버 주소를 저장한 뒤 다시 눌러 주세요.'); await api('/mail/smtp/verify', { method: 'POST', body: {} }); return `중계 서버 → ${providerName} 로그인 성공`; });
       runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(x => x.name).join(', ')})`; });
       runTest('testSheet', async () => { const a = await api('/settings/test-sheet', { method: 'POST', body: { which: 'blocked' } }); const b = await api('/settings/test-sheet', { method: 'POST', body: { which: 'advertisers' } }); return `영업정지 시트 ${fmt(a.rows)}행 · 기광고주 시트 ${fmt(b.rows)}행 읽기 성공`; });
     };

@@ -401,7 +401,7 @@
     const docs = await api(`/documents?kind=${kind}`);
     const isNews = kind === 'newsletter';
     container.innerHTML = `
-      ${!META.smtp.configured ? '<div class="note warn">Gmail 계정이 설정되지 않았습니다. <a href="#/manage/api">관리 › API 관리</a>에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.</div>' : ''}
+      ${!META.smtp.configured ? `<div class="note warn">${META.smtp.provider === 'hiworks' ? '하이웍스' : 'Gmail'} 계정이 설정되지 않았습니다. <a href="#/manage/api">관리 › API 관리</a>에서 메일 계정을 등록해 주세요.</div>` : ''}
       <div class="grid grid-2">
         <div>
           <div class="card">
@@ -446,7 +446,7 @@
               <span style="flex:1"></span>
               <button class="btn btn-accent" id="mSend">대량 발송 시작</button>
             </div>
-            <div class="small muted mt inline">발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''}) · 메일 간 1.5초 간격으로 순차 발송 <button class="btn btn-xs" id="mVerify">발송 연결 테스트</button><span id="mVerifyMsg"></span></div>
+            <div class="small muted mt inline">발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''}) · 여러 통을 동시에 발송 <button class="btn btn-xs" id="mVerify">발송 연결 테스트</button><span id="mVerifyMsg"></span></div>
           </div>
         </div>
       </div>`;
@@ -541,28 +541,29 @@
     };
   }
 
-  // 수신함: Gmail 받은편지함에서 읽은 메일 (회신 · 반송 자동 반영)
+  // 수신함: 발송 계정의 받은편지함에서 읽은 메일 (회신 · 문의 · 반송 자동 반영)
   async function renderInbox(container) {
     const state = { kind: '', q: '', page: 1, size: 50 };
-    const kindTag = (k) => ({ reply: tag('회신', 'ok'), bounce: tag('반송', 'bad'), other: tag('기타') }[k] || tag(k));
+    const kindTag = (k) => ({ reply: tag('회신', 'ok'), inquiry: tag('문의', 'info'), bounce: tag('반송', 'bad'), other: tag('기타') }[k] || tag(k));
     const draw = async () => {
       const d = await api(`/inbox?kind=${state.kind}&q=${encodeURIComponent(state.q)}&page=${state.page}&size=${state.size}`);
       const st = d.status;
       const failed = /^실패/.test(st.lastResult || '');
       container.innerHTML = `
         <div class="note ${failed ? 'warn' : ''}"><b>${esc(st.user || '수신 계정 미설정')}</b> 받은편지함을 ${st.pollMinutes > 0 ? `${st.pollMinutes}분마다 자동으로` : '수동으로만'} 확인합니다 (${esc(st.host)}:${st.port}).
-          ${st.storeAll ? '받은 메일을 모두 기록합니다. ' : '발송한 업체의 회신·반송만 기록하고, 받은편지함의 다른 메일은 저장하지 않습니다. '}발송한 업체가 회신하면 발송내역의 회신 상태가 <b>회신</b>으로 바뀌고 <a href="#/manage/inquiries">고객 관리</a>에 신규 건으로 등록됩니다. 반송 메일은 해당 발송 건을 실패로 표시합니다.<br>
+          ${st.storeAll ? '받은 메일을 모두 기록합니다. ' : `발송한 업체의 회신·반송과 <b>${esc(st.inquiryTo || '공식 주소')}</b>로 온 문의만 기록하고, 받은편지함의 다른 메일은 저장하지 않습니다. `}발송한 업체가 회신하면 발송내역의 회신 상태가 <b>회신</b>으로 바뀌고, 공식 주소로 온 문의와 함께 <a href="#/manage/inquiries">고객 관리</a>에 신규 건으로 등록됩니다. 반송 메일은 해당 발송 건을 실패로 표시합니다.<br>
           <span class="small">마지막 확인: ${esc(st.lastCheck || '없음')} · ${esc(st.lastResult || '아직 확인하지 않았습니다.')}</span>
           ${failed ? '<div class="small" style="margin-top:4px">계정/비밀번호는 <a href="#/manage/api">관리 › API 관리</a>에서 수정할 수 있습니다.</div>' : ''}</div>
         <div class="grid grid-4 mb">
           <div class="kpi"><div class="label">회신</div><div class="value" style="color:var(--ok)">${fmt(d.counts.reply)}</div></div>
+          <div class="kpi"><div class="label">문의</div><div class="value" style="color:var(--accent-2, #1c8fd1)">${fmt(d.counts.inquiry)}</div></div>
           <div class="kpi"><div class="label">반송</div><div class="value" style="color:var(--bad)">${fmt(d.counts.bounce)}</div></div>
           <div class="kpi"><div class="label">기타 수신</div><div class="value">${fmt(d.counts.other)}</div></div>
           <div class="kpi"><div class="label">수신 확인</div><div class="value" style="font-size:14px;margin-top:10px"><button class="btn btn-sm btn-primary" id="ibFetch">지금 수신 확인</button></div></div>
         </div>
         <div class="card">
           <div class="card-head"><h2>수신 메일 <span class="muted small">총 ${fmt(d.total)}건</span></h2>
-            <div class="inline"><select class="select" id="ibKind" style="width:120px"><option value="">전체</option><option value="reply" ${state.kind === 'reply' ? 'selected' : ''}>회신</option><option value="bounce" ${state.kind === 'bounce' ? 'selected' : ''}>반송</option><option value="other" ${state.kind === 'other' ? 'selected' : ''}>기타</option></select>
+            <div class="inline"><select class="select" id="ibKind" style="width:120px"><option value="">전체</option><option value="reply" ${state.kind === 'reply' ? 'selected' : ''}>회신</option><option value="inquiry" ${state.kind === 'inquiry' ? 'selected' : ''}>문의</option><option value="bounce" ${state.kind === 'bounce' ? 'selected' : ''}>반송</option><option value="other" ${state.kind === 'other' ? 'selected' : ''}>기타</option></select>
             <input class="input" id="ibQ" style="width:200px" placeholder="보낸사람/제목 검색" value="${esc(state.q)}"><button class="btn btn-sm" id="ibSearch">검색</button></div></div>
           <div class="table-wrap"><table><thead><tr><th>수신일시</th><th>구분</th><th>보낸사람</th><th>업체</th><th>제목</th><th>내용</th><th></th></tr></thead>
           <tbody>${d.rows.length ? d.rows.map(r => `<tr><td class="small">${dt(r.received_at)}</td><td>${kindTag(r.kind)}</td><td class="small"><b>${esc(r.from_name || '')}</b><br>${esc(r.from_email)}</td><td>${esc(r.company_name || '-')}</td><td><span class="ellipsis" style="max-width:240px" title="${esc(r.subject)}">${esc(r.subject)}</span></td><td class="small"><span class="ellipsis" style="max-width:300px" title="${esc(r.snippet)}">${esc(r.snippet)}</span></td><td class="inline">${r.campaign_id ? `<button class="btn btn-xs" data-camp="${r.campaign_id}">발송내역</button>` : ''}<button class="btn btn-xs btn-danger" data-del="${r.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="7" class="empty">수신된 메일이 없습니다. "지금 수신 확인"을 눌러 보세요.</td></tr>'}</tbody></table></div>
@@ -570,7 +571,7 @@
         </div>`;
       $('#ibFetch', container).onclick = async () => {
         const b = $('#ibFetch', container); b.disabled = true; b.textContent = '확인 중…';
-        try { const r = await api('/inbox/fetch', { method: 'POST', body: {} }); toast(r.skipped ? r.message : `새 메일 ${r.fetched}통 (회신 ${r.replies}, 반송 ${r.bounces})`, 'ok'); } catch (e) { toast(e.message, 'bad'); }
+        try { const r = await api('/inbox/fetch', { method: 'POST', body: {} }); toast(r.skipped ? r.message : `새 메일 ${r.fetched}통 (회신 ${r.replies}, 문의 ${r.inquiries || 0}, 반송 ${r.bounces})`, 'ok'); } catch (e) { toast(e.message, 'bad'); }
         draw();
       };
       $('#ibSearch', container).onclick = () => { state.kind = $('#ibKind', container).value; state.q = $('#ibQ', container).value; state.page = 1; draw(); };
@@ -812,7 +813,7 @@
   // ---------- 초기화 ----------
   function refreshPill() {
     const pill = $('#smtpPill');
-    const name = 'Gmail';
+    const name = META.smtp.provider === 'hiworks' ? '하이웍스' : 'Gmail';
     pill.textContent = META.smtp.configured ? `${name} ${META.smtp.user}${META.smtp.mode === 'relay' ? ' · 중계' : ''}` : '메일 계정 미설정';
     pill.classList.remove('ok', 'bad');
     pill.classList.add(META.smtp.configured ? 'ok' : 'bad');

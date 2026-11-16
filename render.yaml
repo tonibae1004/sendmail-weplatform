@@ -31,6 +31,17 @@ services:
       - key: ADMIN_PASSWORD
         sync: false          # 대시보드에서 직접 입력
       # ---- 발신·수신 계정: Gmail 계정 하나 (smtp.gmail.com 발송, imap.gmail.com 수신) ----
+      # MAIL_PROVIDER(hiworks | gmail)는 관리 > API 관리의 "사용할 메일 계정"에서 고른다. 하이웍스 계정을 쓰려면 아래 SMTP_USER / SMTP_PASS를 채운다.
+      - key: SMTP_HOST
+        value: smtps.hiworks.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_SECURE
+        value: "true"
+      - key: SMTP_USER
+        sync: false          # 하이웍스 로그인 아이디(계정 전체 주소) — 대시보드에서 직접 입력
+      - key: SMTP_PASS
+        sync: false          # 하이웍스 메일 전용 비밀번호 — 대시보드에서 직접 입력
       - key: GMAIL_USER
         value: we.veryjiny@gmail.com
       - key: GMAIL_APP_PASSWORD

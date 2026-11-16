@@ -1,5 +1,6 @@
-// 수신 메일 처리: Gmail 받은편지함(IMAP)을 읽어 회신·반송을 발송내역에 반영
+// 수신 메일 처리: 하이웍스 받은편지함(POP3) 또는 Gmail 받은편지함(IMAP)을 읽어 회신·반송·문의를 반영
 const { simpleParser } = require('mailparser');
+const { Pop3, RelayPop3 } = require('./pop3');
 const { db, getConfig, setSetting, getSetting, normalizeEmail, splitEmails } = require('../db');
 
 db.exec(`
@@ -11,7 +12,7 @@ CREATE TABLE IF NOT EXISTS inbox (
   subject TEXT DEFAULT '',
   received_at TEXT DEFAULT '',
   snippet TEXT DEFAULT '',
-  kind TEXT DEFAULT 'other',        -- reply | bounce | other
+  kind TEXT DEFAULT 'other',        -- reply | bounce | inquiry | other
   send_id INTEGER,
   campaign_id INTEGER,
   company_name TEXT DEFAULT '',
@@ -19,27 +20,57 @@ CREATE TABLE IF NOT EXISTS inbox (
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_kind ON inbox(kind);
+CREATE TABLE IF NOT EXISTS inbox_seen (uidl TEXT PRIMARY KEY);
 `);
 
 const FIRST_RUN = 100;        // 최초 연결 시 최근 N통만 확인
 const MAX_PER_RUN = 200;
 
-// 수신 설정: 발송과 같은 Gmail 계정의 받은편지함 (imap.gmail.com:993)
+// 수신 설정: 발송과 같은 계정의 받은편지함.
+//  - 하이웍스: pop3s.hiworks.com:995 (POP3, 해외 서버에서는 중계 Worker 경유)
+//  - Gmail:    imap.gmail.com:993 (IMAP, 직접 접속)
 function receiveConfig() {
   const smtp = require('./mailer').smtpConfig();
+  const gmail = smtp.provider === 'gmail';
+  const user = gmail ? smtp.user : (getConfig('POP3_USER') || getConfig('SMTP_USER'));
+  const pass = gmail ? smtp.pass : (getConfig('POP3_PASS') || getConfig('SMTP_PASS'));
   const poll = getConfig('INBOX_POLL_MINUTES') || getConfig('POP3_POLL_MINUTES');
   return {
-    provider: 'gmail',
-    host: 'imap.gmail.com',
-    port: 993,
-    user: smtp.user,
-    pass: smtp.pass,
+    provider: smtp.provider,
+    host: gmail ? 'imap.gmail.com' : (getConfig('POP3_HOST') || 'pop3s.hiworks.com'),
+    port: gmail ? 993 : Number(getConfig('POP3_PORT') || 995),
+    user, pass,
     from: smtp.from,
     pollMinutes: poll === '' ? 5 : Number(poll),
-    // 회신·반송이 아닌 일반 메일도 수신함에 기록할지 (기본: 기록하지 않음)
+    // 회신·반송·문의가 아닌 일반 메일도 수신함에 기록할지 (기본: 기록하지 않음)
     storeAll: String(getConfig('INBOX_STORE_ALL')).trim().toLowerCase() === 'true',
-    configured: !!(smtp.user && smtp.pass),
+    configured: !!(user && pass),
+    // 하이웍스 수신은 발송과 같은 중계 서버를 사용 (설정되어 있으면 Worker 경유)
+    relayUrl: smtp.relayUrl,
+    relaySecret: smtp.relaySecret,
   };
+}
+
+function makeClient(cfg, timeout) {
+  if (cfg.relayUrl && cfg.relaySecret) return new RelayPop3({ host: cfg.host, port: cfg.port, relayUrl: cfg.relayUrl, relaySecret: cfg.relaySecret });
+  return new Pop3({ host: cfg.host, port: cfg.port, ...(timeout ? { timeout } : {}) });
+}
+
+function explainPop3Error(e) {
+  const msg = String((e && e.message) || e);
+  if (e && e.relay === 'unreachable') return msg + ' — 관리 > API 관리의 중계 서버 주소(MAIL_RELAY_URL)를 확인해 주세요.';
+  if (e && e.relay === 'secret') return '중계 서버 인증 실패: 사이트의 중계 비밀키(MAIL_RELAY_SECRET)가 Cloudflare Worker의 RELAY_SECRET과 다릅니다.';
+  if (e && e.relay === 'connect') return '중계 서버가 하이웍스 수신 서버에 연결하지 못했습니다: ' + msg.slice(0, 160);
+  if (e && e.relay === 'request') return '수신 요청 오류: ' + msg.slice(0, 200) + ' (중계 Worker가 최신 버전으로 배포되었는지 확인해 주세요)';
+  if (/AUTH|Access denied|authentication|password|permission|denied/i.test(msg)) {
+    return '수신 인증 실패: 하이웍스가 아이디/비밀번호를 거부했습니다. 로그인 아이디가 계정 전체 주소(예: hun1878@weplatform.kr)인지, 하이웍스 메일 > 환경설정에서 POP3/SMTP가 "사용"인지, '
+      + '메일 전용 비밀번호를 쓰는 계정이면 그 비밀번호를 입력했는지 확인해 주세요. (서버 응답: ' + msg.slice(0, 140) + ')';
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|시간 초과|EAI_AGAIN/i.test(msg)) {
+    return '수신 서버 연결 실패: 호스트/포트(pop3s.hiworks.com, 995)를 확인해 주세요. 하이웍스는 해외 IP 접속을 받지 않으므로, '
+      + '해외 서버에서는 관리 > API 관리에 중계 서버 주소와 비밀키를 등록해야 합니다. (' + msg.slice(0, 120) + ')';
+  }
+  return msg;
 }
 
 function explainImapError(e) {
@@ -72,11 +103,22 @@ function headerEmails(parsed, name) {
   return splitEmails(text);
 }
 
-// 한 통 처리 → inbox 행 삽입, 회신/반송을 발송내역에 반영
+// 자동 발송 메일(공지·뉴스레터·자동응답·알림 전용 주소)은 문의로 보지 않는다
+function isAutomated(fromEmail, parsed) {
+  const hdr = (n) => { const v = parsed.headers && parsed.headers.get(n); return v ? (typeof v === 'string' ? v : (v.text || '')) : ''; };
+  const autoSubmitted = hdr('auto-submitted').trim();
+  return /(^|[._-])(no-?reply|do-?not-?reply|noreply|mailer-daemon|postmaster|bounces?|notifications?)([._+-]|@)/i.test(fromEmail)
+    || (autoSubmitted && !/^no$/i.test(autoSubmitted))
+    || /bulk|junk|list/i.test(hdr('precedence'))
+    || ['list', 'list-unsubscribe', 'list-id', 'x-autoreply', 'x-autorespond'].some((n) => parsed.headers && parsed.headers.has(n));
+}
+
+// 한 통 처리 → inbox 행 삽입, 회신/반송/문의를 반영
 // opts.alsoOwn: 우리 쪽 주소로 취급할 추가 주소(보낸 사람 주소 등)
-// opts.onlyAddressedTo: 회신·반송이 아닌 일반 메일은 이 주소로 온 것만 저장
-// opts.repliesOnly: 회신·반송이 아닌 일반 메일은 저장하지 않음 (받은편지함의 다른 메일 제외)
+// opts.inquiryTo: 이 주소(공식 발송·문의 주소)로 온 일반 메일은 "문의"로 기록하고 고객 관리에 신규 건으로 등록
+// opts.repliesOnly: 회신·반송·문의가 아닌 일반 메일은 저장하지 않음 (받은편지함의 다른 메일 제외)
 function processMessage(uidl, parsed, ownAddress, opts = {}) {
+  if (db.prepare('SELECT 1 FROM inbox WHERE uidl = ?').get(uidl)) return 'duplicate';   // 이미 처리한 메일
   const ownSet = new Set([ownAddress, ...(opts.alsoOwn || [])].filter(Boolean));
   const addrs = (field) => [].concat(field || []).flatMap((f) => (f.value || []).map((v) => normalizeEmail(v.address || '')));
   const fromObj = (parsed.from && parsed.from.value && parsed.from.value[0]) || {};
@@ -139,13 +181,17 @@ function processMessage(uidl, parsed, ownAddress, opts = {}) {
     }
   }
 
-  if (kind === 'other') {
-    if (opts.repliesOnly) return 'ignored';
-    if (opts.onlyAddressedTo) {
-      const rcpts = [...addrs(parsed.to), ...addrs(parsed.cc)];
-      if (!rcpts.includes(opts.onlyAddressedTo)) return 'ignored';
+  // 회신·반송이 아닌 메일: 공식 주소(contact@)로 온 사람의 메일은 문의로 기록한다
+  if (kind === 'other' && opts.inquiryTo && fromEmail && !ownSet.has(fromEmail) && !isAutomated(fromEmail, parsed)) {
+    const rcpts = [...addrs(parsed.to), ...addrs(parsed.cc), ...headerEmails(parsed, 'delivered-to'), ...headerEmails(parsed, 'x-original-to')];
+    if (rcpts.includes(opts.inquiryTo)) {
+      kind = 'inquiry';
+      const r = db.prepare("INSERT INTO inquiries(type, company, name, email, industry, message, source, status) VALUES ('문의', ?, ?, ?, '', ?, 'mail', '신규')")
+        .run(fromName, fromName, fromEmail, `[${subject}]\n${snippet}`);
+      inquiryId = Number(r.lastInsertRowid);
     }
   }
+  if (kind === 'other' && opts.repliesOnly) return 'ignored';
 
   db.prepare(`INSERT OR IGNORE INTO inbox(uidl, from_email, from_name, subject, received_at, snippet, kind, send_id, campaign_id, company_name, inquiry_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -164,10 +210,37 @@ function gmailClient(cfg) {
   return client;
 }
 
-// 로그인만 확인 (API 관리 > 수신 연결 테스트)
-async function verifyInbox() {
-  const cfg = receiveConfig();
-  if (!cfg.configured) throw new Error('Gmail 계정이 설정되지 않았습니다. 관리 > API 관리에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.');
+const notConfiguredMessage = (cfg) => cfg.provider === 'hiworks'
+  ? '하이웍스 계정이 설정되지 않았습니다. 관리 > API 관리에서 하이웍스 로그인 아이디와 비밀번호를 등록해 주세요.'
+  : 'Gmail 계정이 설정되지 않았습니다. 관리 > API 관리에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.';
+
+// 처리 옵션: 우리 주소(로그인 계정·공식 발송 주소)와 문의 수신 주소
+function processOptions(cfg) {
+  const own = normalizeEmail(cfg.user);
+  const publicAddr = normalizeEmail(cfg.from || cfg.user);
+  return {
+    own,
+    opts: {
+      alsoOwn: publicAddr && publicAddr !== own ? [publicAddr] : [],
+      inquiryTo: publicAddr || own,
+      // 기본: 발송한 업체의 회신·반송과 공식 주소로 온 문의만 기록. "기타 메일도 기록"을 켠 경우에만 나머지 메일을 남긴다
+      repliesOnly: !cfg.storeAll,
+    },
+  };
+}
+
+function tally(result, kind) {
+  result.fetched++;
+  if (kind === 'reply') result.replies++;
+  else if (kind === 'bounce') result.bounces++;
+  else if (kind === 'inquiry') result.inquiries++;
+  else if (kind === 'ignored' || kind === 'duplicate') result.ignored++;
+  else result.others++;
+}
+const summary = (label, result) => `정상 · ${label} ${result.total}통 중 새 메일 ${result.fetched}통 (회신 ${result.replies}, 문의 ${result.inquiries}, 반송 ${result.bounces})`;
+
+// ---------- Gmail (IMAP) ----------
+async function verifyGmail(cfg) {
   const client = gmailClient(cfg);
   try {
     await client.connect();
@@ -180,13 +253,7 @@ async function verifyInbox() {
   }
 }
 
-let running = false;
-async function fetchInbox() {
-  if (running) return { skipped: true, message: '이미 수신 확인이 진행 중입니다.' };
-  const cfg = receiveConfig();
-  if (!cfg.configured) throw new Error('Gmail 계정이 설정되지 않았습니다. 관리 > API 관리에서 Gmail 계정과 앱 비밀번호를 등록해 주세요.');
-  running = true;
-  const result = { total: 0, fetched: 0, replies: 0, bounces: 0, others: 0, ignored: 0, skippedOld: 0 };
+async function fetchGmail(cfg, result) {
   const client = gmailClient(cfg);
   try {
     await client.connect();
@@ -198,10 +265,7 @@ async function fetchInbox() {
       let state = {};
       try { state = JSON.parse(getSetting('GMAIL_IMAP_STATE', '{}')) || {}; } catch { state = {}; }
       const known = state.user === cfg.user && state.uidValidity === validity && Number(state.lastUid) > 0;
-      const own = normalizeEmail(cfg.user);
-      const fromAddr = normalizeEmail(cfg.from || cfg.user);
-      // 기본: 발송한 업체의 회신·반송만 기록. "기타 메일도 기록"을 켠 경우에만 나머지 메일을 남긴다
-      const opts = { alsoOwn: fromAddr && fromAddr !== own ? [fromAddr] : [], repliesOnly: !cfg.storeAll };
+      const { own, opts } = processOptions(cfg);
       let lastUid = known ? Number(state.lastUid) : 0;
 
       if (result.total > 0) {
@@ -217,10 +281,7 @@ async function fetchInbox() {
         for (const m of batch) {
           try {
             const parsed = await simpleParser(m.source, { skipImageLinks: true, skipTextLinks: true });
-            const kind = processMessage(`gmail:${validity}:${m.uid}`, parsed, own, opts);
-            result.fetched++;
-            if (kind === 'reply') result.replies++; else if (kind === 'bounce') result.bounces++;
-            else if (kind === 'ignored') result.ignored++; else result.others++;
+            tally(result, processMessage(`gmail:${validity}:${m.uid}`, parsed, own, opts));
           } catch (e) {
             console.error('[inbox] 메일 처리 실패', m.uid, e.message);
           }
@@ -232,15 +293,96 @@ async function fetchInbox() {
       lock.release();
     }
     await client.logout();
-    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
-    setSetting('INBOX_LAST_RESULT', `정상 · Gmail 받은편지함 ${result.total}통 중 새 메일 ${result.fetched}통 (회신 ${result.replies}, 반송 ${result.bounces})`);
-    return result;
+    return summary('Gmail 받은편지함', result);
   } catch (e) {
     try { client.close(); } catch { /* noop */ }
-    const msg = explainImapError(e);
+    throw new Error(explainImapError(e));
+  }
+}
+
+// ---------- 하이웍스 (POP3) ----------
+async function verifyHiworks(cfg) {
+  const client = makeClient(cfg, 15000);
+  try {
+    await client.connect();
+    await client.login(cfg.user, cfg.pass);
+    const st = await client.stat();
+    await client.quit();
+    return st;
+  } catch (e) {
+    try { if (client.socket) client.socket.destroy(); } catch { /* noop */ }
+    throw new Error(explainPop3Error(e));
+  }
+}
+
+async function fetchHiworks(cfg, result) {
+  const client = makeClient(cfg);
+  try {
+    await client.connect();
+    await client.login(cfg.user, cfg.pass);
+    const list = await client.uidl();
+    result.total = list.length;
+    const seen = new Set(db.prepare('SELECT uidl FROM inbox_seen').all().map((r) => r.uidl));
+    const markSeen = db.prepare('INSERT OR IGNORE INTO inbox_seen(uidl) VALUES (?)');
+    let fresh = list.filter((m) => !seen.has(m.uidl));
+    if (seen.size === 0 && fresh.length > FIRST_RUN) {
+      // 최초 연결: 오래된 메일은 읽지 않고 건너뜀
+      const old = fresh.slice(0, fresh.length - FIRST_RUN);
+      db.prepare('BEGIN').run();
+      for (const m of old) markSeen.run(m.uidl);
+      db.prepare('COMMIT').run();
+      result.skippedOld = old.length;
+      fresh = fresh.slice(-FIRST_RUN);
+    }
+    fresh = fresh.slice(-MAX_PER_RUN);
+    const { own, opts } = processOptions(cfg);
+    for (let i = 0; i < fresh.length; i += 20) {
+      const chunk = fresh.slice(i, i + 20);
+      const raws = await client.topMany(chunk, 200);     // 연결·인증 오류는 여기서 중단
+      for (const m of chunk) {
+        const raw = raws.get(m.uidl);
+        if (raw) {
+          try {
+            const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextLinks: true });
+            tally(result, processMessage(m.uidl, parsed, own, opts));
+          } catch (e) {
+            console.error('[inbox] 메일 처리 실패', m.uidl, e.message);
+          }
+        }
+        markSeen.run(m.uidl);
+      }
+    }
+    await client.quit();
+    return summary('받은편지함', result);
+  } catch (e) {
+    try { if (client.socket) client.socket.destroy(); } catch { /* noop */ }
+    throw new Error(explainPop3Error(e));
+  }
+}
+
+// 로그인만 확인 (API 관리 > 수신 연결 테스트)
+async function verifyInbox() {
+  const cfg = receiveConfig();
+  if (!cfg.configured) throw new Error(notConfiguredMessage(cfg));
+  return cfg.provider === 'gmail' ? verifyGmail(cfg) : verifyHiworks(cfg);
+}
+
+let running = false;
+async function fetchInbox() {
+  if (running) return { skipped: true, message: '이미 수신 확인이 진행 중입니다.' };
+  const cfg = receiveConfig();
+  if (!cfg.configured) throw new Error(notConfiguredMessage(cfg));
+  running = true;
+  const result = { total: 0, fetched: 0, replies: 0, bounces: 0, inquiries: 0, others: 0, ignored: 0, skippedOld: 0 };
+  try {
+    const message = cfg.provider === 'gmail' ? await fetchGmail(cfg, result) : await fetchHiworks(cfg, result);
     setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
-    setSetting('INBOX_LAST_RESULT', '실패 · ' + msg);
-    throw new Error(msg);
+    setSetting('INBOX_LAST_RESULT', message);
+    return result;
+  } catch (e) {
+    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
+    setSetting('INBOX_LAST_RESULT', '실패 · ' + e.message);
+    throw e;
   } finally {
     running = false;
   }
@@ -249,8 +391,10 @@ async function fetchInbox() {
 function inboxStatus() {
   const cfg = receiveConfig();
   return {
-    provider: 'gmail', mode: 'direct',
+    provider: cfg.provider,
+    mode: cfg.provider === 'gmail' ? 'direct' : (cfg.relayUrl && cfg.relaySecret ? 'relay' : 'direct'),
     host: cfg.host, port: cfg.port, user: cfg.user, configured: cfg.configured, pollMinutes: cfg.pollMinutes, storeAll: cfg.storeAll,
+    inquiryTo: normalizeEmail(cfg.from || cfg.user),
     lastCheck: getSetting('INBOX_LAST_CHECK', ''), lastResult: getSetting('INBOX_LAST_RESULT', ''),
   };
 }
