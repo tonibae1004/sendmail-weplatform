@@ -53,9 +53,9 @@ services:
       - key: MAIL_FROM_NAME
         value: 위플랫폼
       - key: MAIL_CONCURRENCY
-        value: "5"             # 동시에 보내는 메일 수
+        value: "8"             # 동시 접속 수 (접속 한 번으로 여러 통을 이어서 보냄)
       - key: MAIL_SEND_INTERVAL_MS
-        value: "200"           # 동시 발송 한 줄마다의 대기(ms)
+        value: "200"           # 중계 서버 없이 직접 접속할 때만 쓰는 발송 간격(ms)
       - key: BLOCKED_SHEET_CSV
         value: https://docs.google.com/spreadsheets/d/1HiPS_shPYzOQsdku3aeCy4DJDQwFNHgNkHyZdU12xy8/export?format=csv&gid=1264666892
       - key: ADVERTISER_SHEET_CSV

@@ -5,6 +5,7 @@
 //
 //   POST /verify  : 접속 + 로그인만 확인
 //   POST /send    : 본문(raw MIME, CRLF, dot-stuffing 완료)을 그대로 전달
+//   POST /sendbatch : 한 번의 접속으로 여러 통을 연달아 전달 (대량 발송용, 아래 설명)
 //
 // 요청 헤더
 //   Authorization: Bearer <RELAY_SECRET>
@@ -176,6 +177,83 @@ async function handleSend(request, env) {
   } finally {
     await closeSession(session);
   }
+}
+
+// ---------------------------------------------------------------------------
+// POST /sendbatch : 한 번의 접속·로그인으로 여러 통을 연달아 보낸다 (메일마다 접속·로그인하지 않아 훨씬 빠르다)
+//   본문: [4바이트 길이][JSON {messages:[{to, pre, post, shared}]}][공통 첨부 바이트(base64 텍스트)]
+//   각 메일 = pre + (shared면 공통 첨부) + post. pre/post는 CRLF·dot-stuffing이 끝난 상태.
+//   응답: {ok:true, results:[{ok} | {ok:false, code, stage, error, temp, stop, ambiguous}]}
+//         results가 messages보다 짧으면 나머지는 보내지 않은 것이므로 사이트가 다시 보낸다.
+// ---------------------------------------------------------------------------
+const BATCH_MAX_MESSAGES = 60;
+const BATCH_MAX_BYTES = 40 * 1024 * 1024;
+
+async function sendOne(smtp, from, m, shared) {
+  let stage = 'mail';
+  try {
+    await smtp.cmd(`MAIL FROM:<${from}>`, 'mail');
+    stage = 'rcpt';
+    await smtp.cmd(`RCPT TO:<${m.to}>`, 'rcpt');
+    stage = 'data';
+    await smtp.cmd('DATA', 'data', [3]);
+    stage = 'data-end';
+    await smtp.writer.write(enc.encode(m.pre));
+    if (m.shared) await smtp.writer.write(shared);
+    if (m.post) await smtp.writer.write(enc.encode(m.post));
+    const tail = m.post || (m.shared ? '' : m.pre);
+    await smtp.writer.write(enc.encode(tail.endsWith('\r\n') ? '.\r\n' : '\r\n.\r\n'));
+    await smtp.expect('data-end', [2]);
+    return { ok: true };
+  } catch (e) {
+    const code = e instanceof SmtpError ? (e.code || null) : null;
+    const base = { ok: false, code, stage: (e instanceof SmtpError && e.stage) || stage, error: String((e && e.message) || e) };
+    // 서버가 답을 준 거절: 400대는 잠시 뒤 재시도할 일시 거절 → 이 접속은 멈춘다 / 500대는 이 수신자만 실패
+    if (code) {
+      if (code >= 400 && code < 500) return { ...base, temp: true, stop: true };
+      if (base.stage !== 'data-end') {
+        try { await smtp.cmd('RSET', 'rset'); } catch { return { ...base, stop: true }; }
+      }
+      return base;
+    }
+    // 답 없이 끊김·시간 초과: 이 메일이 전달됐는지 알 수 없다 → 자동 재시도하지 않고 접속을 닫는다
+    return { ...base, stop: true, ambiguous: stage === 'data' || stage === 'data-end' };
+  }
+}
+
+async function handleSendBatch(request, env) {
+  const target = readTarget(request, env);
+  const from = (request.headers.get('x-mail-from') || '').trim();
+  if (!ADDR_RE.test(from)) throw new SmtpError('request', '발신 주소 형식이 잘못되었습니다.');
+  const declared = Number(request.headers.get('content-length') || 0);
+  if (declared > BATCH_MAX_BYTES) throw new SmtpError('request', '한 번에 보내는 크기가 40MB를 넘습니다.');
+  const body = new Uint8Array(await request.arrayBuffer());
+  if (body.length < 6 || body.length > BATCH_MAX_BYTES) throw new SmtpError('request', '요청 본문 크기가 잘못되었습니다.');
+  const metaLen = new DataView(body.buffer, body.byteOffset, 4).getUint32(0);
+  if (metaLen < 2 || 4 + metaLen > body.length) throw new SmtpError('request', '요청 형식이 잘못되었습니다.');
+  let messages;
+  try { messages = JSON.parse(dec.decode(body.subarray(4, 4 + metaLen))).messages; } catch { messages = null; }
+  const shared = body.subarray(4 + metaLen);
+  if (!Array.isArray(messages) || !messages.length || messages.length > BATCH_MAX_MESSAGES) throw new SmtpError('request', '메일 목록이 비어 있거나 너무 많습니다.');
+  for (const m of messages) {
+    if (!m || !ADDR_RE.test(String(m.to)) || typeof m.pre !== 'string' || (m.post != null && typeof m.post !== 'string')) throw new SmtpError('request', '메일 항목 형식이 잘못되었습니다.');
+    if (m.shared && !shared.length) throw new SmtpError('request', '공통 첨부가 전달되지 않았습니다.');
+    if (m.pre.length + (m.post || '').length + (m.shared ? shared.length : 0) > MAX_BYTES) throw new SmtpError('request', '메일 크기가 24MB를 넘습니다.');
+  }
+
+  let session;
+  const results = [];
+  try {
+    session = await openSession(target);
+    for (const m of messages) {
+      const r = await sendOne(session.smtp, from, m, shared);
+      results.push(r);
+      if (r.stop) break;
+    }
+  } finally {
+    await closeSession(session);
+  }
+  return json({ ok: true, results });
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +473,7 @@ async function handleStore(request, env, url) {
 const ROUTES = {
   '/verify': (request, env) => handleVerify(request, env),
   '/send': (request, env) => handleSend(request, env),
+  '/sendbatch': (request, env) => handleSendBatch(request, env),
   '/pop3/verify': (request, env) => handlePop3(request, env, 'verify'),
   '/pop3/uidl': (request, env) => handlePop3(request, env, 'uidl'),
   '/pop3/top': (request, env) => handlePop3(request, env, 'top'),

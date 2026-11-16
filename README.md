@@ -16,7 +16,8 @@
 
 - `MAIL_PROVIDER`(관리 › API 관리 › 사용할 메일 계정)로 **hiworks** 또는 **gmail** 중 하나를 고르면, 그 계정 하나로 발신과 수신을 모두 처리합니다.
 - **하이웍스**: `SMTP_USER`(로그인 아이디 = 계정 전체 주소) / `SMTP_PASS`(메일 전용 비밀번호)로 발송(smtps.hiworks.com:465)하고, 같은 계정으로 POP3(pop3s.hiworks.com:995) 수신합니다. 공식 발송 주소는 `MAIL_FROM`(예: contact@weplatform.kr). 하이웍스 메일 › 환경설정에서 **POP3/SMTP 설정을 "사용"**으로 켜 두어야 합니다. 하이웍스는 해외 IP 접속을 받지 않으므로 중계 Worker를 **서울 리전**에서 실행하고(`relay/wrangler.toml`의 `[placement]`), 발송과 수신(POP3) 모두 이 Worker를 거칩니다.
-- **문의 체크**: 받은편지함에서 공식 주소(`MAIL_FROM`)로 온 사람의 메일은 "문의"로 수신함에 기록하고 고객 관리에 신규 건으로 등록합니다(자동 발송·뉴스레터·공지 메일과 개인 주소로 온 메일은 제외). 발송한 업체의 답장은 발송내역의 회신 상태를 "회신"으로 바꿉니다. 하이웍스 동시 발송 수 기본값은 2입니다(`MAIL_CONCURRENCY`).
+- **문의 체크**: 받은편지함에서 공식 주소(`MAIL_FROM`)로 온 사람의 메일은 "문의"로 수신함에 기록하고 고객 관리에 신규 건으로 등록합니다(자동 발송·뉴스레터·공지 메일과 개인 주소로 온 메일은 제외). 발송한 업체의 답장은 발송내역의 회신 상태를 "회신"으로 바꿉니다. 
+- **발송 속도**: 중계 Worker의 `/sendbatch`로 한 번의 접속·로그인에 여러 통(기본 20통, 큰 첨부는 8통)을 이어서 보내고, 첨부는 한 번만 인코딩해 묶음당 한 번만 올립니다. 동시 접속 수 기본값은 Gmail 8, 하이웍스 2이며(`MAIL_CONCURRENCY`, 1~10) 일시 거절(4xx)은 간격을 두고 최대 3번까지 다시 보냅니다. Worker를 갱신했다면 `relay`에서 `npx wrangler deploy`로 다시 배포해야 합니다.
 - **Gmail**: `GMAIL_USER` / `GMAIL_APP_PASSWORD`(16자리 앱 비밀번호)로 발송(smtp.gmail.com:465)하고, 수신은 IMAP(imap.gmail.com:993)으로 직접 읽습니다. `GMAIL_USER` / `GMAIL_APP_PASSWORD`(16자리 앱 비밀번호)로 발송(smtp.gmail.com:465)하고, 수신은 IMAP(imap.gmail.com:993)으로 직접 읽습니다.
 - Render 무료 플랜은 SMTP 포트가 막혀 있어 발송은 중계 Worker를 거칩니다(`relay/wrangler.toml`의 `ALLOWED_HOSTS`에 메일 서버 등록). Gmail의 IMAP 포트는 막혀 있지 않아 수신은 직접 접속합니다.
 - 보낸 사람 주소(`MAIL_FROM`)는 비우면 Gmail 계정 주소입니다. Gmail 계정에 등록되지 않은 다른 주소를 넣으면 Gmail이 계정 주소로 바꿔 보냅니다.
