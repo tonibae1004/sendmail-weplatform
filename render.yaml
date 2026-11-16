@@ -3,7 +3,7 @@
 # 기존 사이트(weplatform-sales)와는 별도 서비스로 만들고, 데이터는 관리 › 백업 JSON → 복원으로 옮깁니다.
 services:
   - type: web
-    name: weplatform-sendmail
+    name: sendmail-weplatform
     runtime: node
     region: singapore
     plan: free               # free: 15분 미접속 시 절전. 재시작·재배포 때 디스크가 비워지므로
@@ -11,7 +11,7 @@ services:
                              # 발송은 Brevo·Resend HTTPS API로 직접 나가므로 SMTP 포트 차단·중계 서버와 무관하다
                              # 항상 켜두려면 plan: starter 로 바꾸고 아래 disk 블록의 주석을 해제하세요 (결제 카드 필요)
     # disk:
-    #   name: weplatform-sendmail-data
+    #   name: sendmail-weplatform-data
     #   mountPath: /var/data
     #   sizeGB: 1
     buildCommand: npm ci
@@ -19,7 +19,7 @@ services:
     healthCheckPath: /healthz
     autoDeploy: true
     # 커스텀 도메인: 서비스 생성 뒤 Settings › Custom Domains 에 sendmail.weplatform.kr 를 추가하고,
-    #   카페24 DNS 에 CNAME  sendmail → weplatform-sendmail.onrender.com  을 넣는다 (인증서는 Render가 자동 발급).
+    #   카페24 DNS 에 CNAME  sendmail → sendmail-weplatform.onrender.com  을 넣는다 (인증서는 Render가 자동 발급).
     envVars:
       - key: TZ
         value: Asia/Seoul        # 발송·수신 시각과 "오늘 한도" 기준을 한국 시간으로

@@ -22,7 +22,7 @@
 2. **Resend** 가입 → Domains 에 `weplatform.kr` 추가 → 안내하는 DNS 레코드를 카페24에 추가(Brevo와 별도 레코드) → API Keys 발급.
 3. **Gmail** `weplatform0@gmail.com`: 2단계 인증 → 앱 비밀번호 발급. **하이웍스** contact@weplatform.kr 받은 메일을 이 Gmail로 자동 전달 설정.
 4. GitHub에 이 폴더를 올리고 Render › New › **Blueprint** 로 `render.yaml` 배포. `sync: false` 항목(ADMIN_PASSWORD · BREVO_API_KEY · RESEND_API_KEY · GMAIL_APP_PASSWORD · DATA_STORE_SECRET · NAVER_CLIENT_SECRET)은 Render 대시보드 Environment 에 직접 입력.
-5. Render › Settings › **Custom Domains** 에 `sendmail.weplatform.kr` 추가 → 카페24 DNS 에 `CNAME sendmail → weplatform-sendmail.onrender.com`.
+5. Render › Settings › **Custom Domains** 에 `sendmail.weplatform.kr` 추가 → 카페24 DNS 에 `CNAME sendmail → sendmail-weplatform.onrender.com`.
 6. 사이트 로그인 → **관리 › API 관리**: Brevo · Resend 연결 테스트(도메인 · 발신자 인증 상태 표시), Gmail 수신 테스트, **웹훅 주소**를 Brevo(Transactional › Webhooks) · Resend(Webhooks)에 등록.
 7. 기존 사이트 **관리 › 백업 JSON 다운로드** → 이 사이트 **관리 › 복원**으로 업체 DB · 영업정지 · 기광고주 · 발송내역 · 양식 이전. 레퍼런스 파일은 다시 업로드.
 8. **메일 발송 › 레퍼런스**: 업종 선택 → 양식 확인(초안 12개는 컨펌 후 "이 양식으로 저장") → 테스트 발송 → 대량 발송.
