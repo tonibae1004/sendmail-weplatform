@@ -70,7 +70,9 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.ht
 app.use((err, req, res, next) => {
   console.error(err);
   if (res.headersSent) return next(err);
-  res.status(err.status || 500).json({ error: err.message || '서버 오류' });
+  // 발송사(Brevo·Resend)가 돌려준 401/403 을 그대로 내리면 화면이 "로그인 필요"로 오해해 로그아웃된다 → 발송사 오류는 502
+  const status = err.provider ? 502 : (err.status || 500);
+  res.status(status).json({ error: err.message || '서버 오류', kind: err.kind, provider: err.provider });
 });
 
 seedIfEmpty();

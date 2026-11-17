@@ -116,14 +116,24 @@ function classify(provider, status, data) {
 }
 
 // ---------- Brevo ----------
+// 제한(Restricted) 키는 "account" 같은 리소스 권한이 없을 수 있다 → 그 경우 트랜잭션 메일 권한만 확인하고 restricted 로 알린다
+const NO_PERM = (e) => e && e.status === 403 && /not authorized for resource/i.test(e.message || '');
 async function brevoVerify() {
   const { brevo } = providerConfig();
   if (!brevo.key) throw new Error('Brevo API 키가 설정되지 않았습니다. 관리 › API 관리에서 BREVO_API_KEY를 등록해 주세요.');
-  const acc = await callJson('brevo', `${BREVO_URL}/account`, { headers: { 'api-key': brevo.key } });
-  const plan = Array.isArray(acc.plan) ? acc.plan.find((p) => p.type === 'free' || p.type === 'subscription') || acc.plan[0] : null;
+  const h = { headers: { 'api-key': brevo.key } };
+  let acc = null, restricted = false, unverified = false;
+  try { acc = await callJson('brevo', `${BREVO_URL}/account`, h); }
+  catch (e) {
+    if (!NO_PERM(e)) throw e;
+    restricted = true;
+    try { await callJson('brevo', `${BREVO_URL}/smtp/statistics/aggregatedReport?days=1`, h); }
+    catch (e2) { if (!NO_PERM(e2)) throw e2; unverified = true; }   // 키는 유효하지만 조회 권한이 전혀 없음 (발송 권한만 있을 수 있음)
+  }
+  const plan = acc && Array.isArray(acc.plan) ? acc.plan.find((p) => p.type === 'free' || p.type === 'subscription') || acc.plan[0] : null;
   let senders = [];
-  try { const s = await callJson('brevo', `${BREVO_URL}/senders`, { headers: { 'api-key': brevo.key } }); senders = (s.senders || []).map((x) => ({ email: x.email, active: !!x.active })); } catch { /* 선택 정보 */ }
-  return { email: acc.email, company: acc.companyName, credits: plan ? plan.credits : undefined, creditsType: plan ? plan.creditsType : undefined, senders };
+  try { const s = await callJson('brevo', `${BREVO_URL}/senders`, h); senders = (s.senders || []).map((x) => ({ email: x.email, active: !!x.active })); } catch { /* 선택 정보 */ }
+  return { restricted, unverified, email: acc ? acc.email : undefined, company: acc ? acc.companyName : undefined, credits: plan ? plan.credits : undefined, creditsType: plan ? plan.creditsType : undefined, senders };
 }
 
 // messages = [{ to, toName, subject, html, text, replyTo, headers }]  → [{ ok, id | error, temp }]
@@ -155,9 +165,15 @@ async function brevoSendBatch(from, messages) {
 async function resendVerify() {
   const { resend } = providerConfig();
   if (!resend.key) throw new Error('Resend API 키가 설정되지 않았습니다. 관리 › API 관리에서 RESEND_API_KEY를 등록해 주세요.');
-  const d = await callJson('resend', `${RESEND_URL}/domains`, { headers: { Authorization: `Bearer ${resend.key}` } });
+  let d;
+  try { d = await callJson('resend', `${RESEND_URL}/domains`, { headers: { Authorization: `Bearer ${resend.key}` } }); }
+  catch (e) {
+    // "Sending access" 전용 키는 도메인 조회가 막힌다 — 키 자체는 유효하므로 restricted 로 알린다
+    if (e.status === 401 && /restricted to only send/i.test(e.message || '')) return { restricted: true, domains: null };
+    throw e;
+  }
   const domains = (d.data || []).map((x) => ({ name: x.name, status: x.status, region: x.region }));
-  return { domains };
+  return { restricted: false, domains };
 }
 
 async function resendSendBatch(from, messages) {

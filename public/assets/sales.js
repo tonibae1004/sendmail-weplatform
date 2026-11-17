@@ -342,12 +342,15 @@ window.WP_EXT = function (WP) {
       runTest('storeSave', async () => { const r = await api('/storage/save', { method: 'POST', body: {} }); WP.refreshPill(); toast(`보관소에 저장했습니다 (${when(r.lastSavedAt)})`, 'ok'); setTimeout(draw, 300); return ''; });
       runTest('testBrevo', async () => {
         const r = await api('/settings/test-brevo', { method: 'POST', body: {} });
+        if (r.unverified) return 'Brevo 키 확인됨 — 제한(Restricted) 키라 계정·발신자 정보는 조회할 수 없습니다. 발송 권한이 있으면 발송은 됩니다. 확실히 하려면 Brevo › API Keys에서 Unrestricted 키를 만들어 넣으세요.';
         const sender = (r.senders || []).find(x => (x.email || '').toLowerCase() === (sm.from || '').toLowerCase());
+        if (r.restricted) return `Brevo 연결 성공 (제한 키 — 트랜잭션 메일 권한 확인)${r.senders && r.senders.length ? (sender ? (sender.active ? ` · 발신자 ${sm.from} 인증됨` : ` · 발신자 ${sm.from} 미인증`) : ` · 발신자 목록에 ${sm.from} 없음`) : ''}`;
         const senderMsg = !r.senders || !r.senders.length ? '' : sender ? (sender.active ? ` · 발신자 ${sm.from} 인증됨` : ` · 발신자 ${sm.from} 미인증(Brevo에서 확인 필요)`) : ` · 발신자 목록에 ${sm.from} 없음 (Brevo › Senders에 추가)`;
         return `Brevo 연결 성공 — 계정 ${r.email || ''}${r.credits != null ? ` · 남은 크레딧 ${fmt(r.credits)}` : ''}${senderMsg}`;
       });
       runTest('testResend', async () => {
         const r = await api('/settings/test-resend', { method: 'POST', body: {} });
+        if (r.restricted) return 'Resend 키 확인됨 — 발송 전용(Sending access) 키라 도메인 인증 상태는 조회할 수 없습니다. Resend › Domains에서 weplatform.kr 이 Verified 인지 확인하세요.';
         const dom = (sm.from || '').split('@')[1] || '';
         const found = (r.domains || []).find(x => x.name === dom);
         return `Resend 연결 성공 — 도메인 ${r.domains && r.domains.length ? r.domains.map(x => `${x.name}(${x.status})`).join(', ') : '없음'}${dom && !found ? ` · ${dom} 도메인을 Resend에 추가·인증해야 합니다` : found && found.status !== 'verified' ? ` · ${dom} 인증 미완료` : ''}`;
