@@ -2,6 +2,7 @@
 //   - Brevo  : POST https://api.brevo.com/v3/smtp/email  (messageVersions로 한 요청에 여러 통, 무료 300통/일)
 //   - Resend : POST https://api.resend.com/emails/batch   (한 요청에 최대 100통, 무료 100통/일 · 3,000통/월)
 // 둘 다 HTTPS라 Render 무료 플랜(SMTP 포트 차단)에서도 중계 서버 없이 바로 동작한다.
+const fs = require('fs');
 const { db, getConfig } = require('../db');
 
 const BREVO_URL = 'https://api.brevo.com/v3';
@@ -167,6 +168,8 @@ async function brevoSendBatch(from, messages) {
     htmlContent: first.html,
     textContent: first.text,
     ...(from.replyTo ? { replyTo: { email: from.replyTo } } : {}),
+    // 자료 파일 첨부 (모든 수신자에게 같은 파일)
+    ...(first.attachment ? { attachment: [{ name: first.attachment.filename, content: fs.readFileSync(first.attachment.path).toString('base64') }] } : {}),
     messageVersions: messages.map((m) => ({
       to: [{ email: m.to, ...(m.toName ? { name: m.toName } : {}) }],
       subject: m.subject,
@@ -200,6 +203,36 @@ async function resendVerify() {
 async function resendSendBatch(from, messages) {
   const { resend, dryRun } = providerConfig();
   if (dryRun) return messages.map((m, i) => ({ ok: true, id: `dryrun-resend-${Date.now()}-${i}` }));
+  // 첨부가 있으면 묶음 API(/emails/batch)가 첨부를 받지 않으므로 한 통씩 보낸다 (초당 2요청 제한에 맞춰 쉬어 가며)
+  if (messages[0] && messages[0].attachment) {
+    const att = messages[0].attachment;
+    const content = fs.readFileSync(att.path).toString('base64');
+    const out = [];
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      const one = {
+        from: `${from.name} <${from.email}>`, to: [m.to], subject: m.subject, html: m.html, text: m.text,
+        ...(m.replyTo || from.replyTo ? { reply_to: m.replyTo || from.replyTo } : {}),
+        headers: { 'X-Entity-Ref-ID': String(m.ref || ''), ...(m.headers || {}) },
+        attachments: [{ filename: att.filename, content }],
+      };
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const data = await callJson('resend', `${RESEND_URL}/emails`, { method: 'POST', headers: { Authorization: `Bearer ${resend.key}` }, body: one });
+          clearUnavailable('resend');
+          out.push({ ok: true, id: data.id || '' });
+          break;
+        } catch (e) {
+          if (e.kind === 'rate' && attempt < 3) { await sleep(1200 * attempt); continue; }
+          if (i === 0) throw e;                       // 첫 통부터 거절이면 묶음 전체의 문제로 보고 위로 알린다
+          out.push({ ok: false, error: e.message });
+          break;
+        }
+      }
+      if (i < messages.length - 1) await sleep(600);
+    }
+    return out;
+  }
   const body = messages.map((m) => ({
     from: `${from.name} <${from.email}>`,
     to: [m.to],

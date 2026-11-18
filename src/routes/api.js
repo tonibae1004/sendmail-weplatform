@@ -372,13 +372,15 @@ router.post('/mail/send', wrap(async (req, res) => {
     document = db.prepare('SELECT * FROM documents WHERE id = ?').get(b.documentId);
     if (!document) return res.status(400).json({ error: '선택한 레퍼런스/뉴스레터를 찾을 수 없습니다.' });
   }
+  const attachFile = !!b.attachFile && !!document;
+  if (attachFile) { const problem = mailer.attachProblem(document); if (problem) return res.status(400).json({ error: problem }); }
   const recipients = buildRecipients(b);
   if (!recipients.length) return res.status(400).json({ error: '수신 대상이 없습니다.' });
   const kind = b.kind === 'newsletter' ? 'newsletter' : 'reference';
   const result = mailer.createCampaign({
     kind, industry: b.industry || (document ? document.industry : ''), document,
     senderName: b.senderName, senderEmail: b.senderEmail, subject: b.subject, body: b.body,
-    recipients, excludeAdvertisers: !!b.excludeAdvertisers, adMark: !!b.adMark,
+    recipients, excludeAdvertisers: !!b.excludeAdvertisers, adMark: !!b.adMark, attachFile,
   });
   if (result.total === 0) return res.status(400).json({ error: '제외 처리 후 발송 가능한 대상이 없습니다.', ...result });
   mailer.runCampaign(result.id);
@@ -389,7 +391,7 @@ router.post('/mail/test', wrap(async (req, res) => {
   const b = req.body || {};
   if (!b.to) return res.status(400).json({ error: '테스트 수신 주소를 입력해 주세요.' });
   const document = b.documentId ? db.prepare('SELECT * FROM documents WHERE id = ?').get(b.documentId) : null;
-  const r = await mailer.sendTestMail({ to: b.to, subject: b.subject || '(제목 없음)', body: b.body || '', document, senderName: b.senderName, adMark: !!b.adMark, via: b.via });
+  const r = await mailer.sendTestMail({ to: b.to, subject: b.subject || '(제목 없음)', body: b.body || '', document, senderName: b.senderName, adMark: !!b.adMark, via: b.via, attachFile: !!b.attachFile });
   res.json({ ok: true, ...r });
 }));
 
@@ -398,9 +400,9 @@ router.post('/mail/render', (req, res) => {
   const b = req.body || {};
   const document = b.documentId ? db.prepare('SELECT * FROM documents WHERE id = ?').get(b.documentId) : null;
   const mc = mailer.mailConfig();
-  const c = mailer.buildContent({ subject: b.subject || '', body: b.body || '', sender_name: b.senderName || mc.fromName, ad_mark: b.adMark ? 1 : 0 },
+  const c = mailer.buildContent({ subject: b.subject || '', body: b.body || '', sender_name: b.senderName || mc.fromName, ad_mark: b.adMark ? 1 : 0, attach_file: b.attachFile ? 1 : 0 },
     { id: 0, email: 'sample@example.com', company_name: b.sampleCompany || '예시브랜드', contact_name: b.sampleContact || '김담당', industry: b.industry || '' }, document, mc);
-  res.json(c);
+  res.json({ ...c, attachment: c.attachment ? { filename: c.attachment.filename, size: c.attachment.size } : null });
 });
 
 router.get('/mail/campaigns', (req, res) => {

@@ -155,6 +155,7 @@ addColumn('sends', 'scheduled_at', 'TEXT');                    // 한도 초과�
 addColumn('sends', 'delivered_at', 'TEXT');                    // 웹훅: 전달 완료
 addColumn('sends', 'opened_at', 'TEXT');                       // 자료 링크 첫 열람
 addColumn('sends', 'doc_opens', 'INTEGER DEFAULT 0');          // 자료 링크 열람 횟수
+addColumn('campaigns', 'attach_file', 'INTEGER DEFAULT 0');     // 1이면 자료를 링크 대신 파일로 첨부해 보낸다
 addColumn('sends', 'unsubscribed_at', 'TEXT');                 // 수신거부 링크 클릭
 addColumn('campaigns', 'ad_mark', 'INTEGER DEFAULT 0');        // 제목에 (광고) 표기
 addColumn('campaigns', 'scheduled_at', 'TEXT');                // 남은 예약 건의 발송 시각

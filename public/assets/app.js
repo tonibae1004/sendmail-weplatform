@@ -416,7 +416,9 @@
             <div class="card-head"><div><h2>1. ${kindName(kind)} 선택</h2><div class="sub">업종을 고르면 해당 업종의 ${kindName(kind)}가 표시됩니다</div></div></div>
             <div class="form-row">
               <label class="field"><span>업종</span><select id="mIndustry">${industryOpts('', '업종 선택')}</select></label>
-              <label class="field"><span>${kindName(kind)} 자료 (다운로드 링크)</span><select id="mDoc"><option value="">자료 없음</option></select><span class="help">파일을 첨부하지 않고 본문의 {자료링크} 자리에 다운로드 링크를 넣습니다. 수신자가 링크를 열면 발송내역에 "열람"으로 표시됩니다.</span></label>
+              <label class="field"><span>${kindName(kind)} 자료</span><select id="mDoc"><option value="">자료 없음</option></select>
+                <label class="check mt" style="display:block"><input type="checkbox" id="mAttach"> <b>PDF 파일로 첨부</b>해서 보내기 (다운로드 링크 대신)</label>
+                <span class="help" id="mAttachHelp">기본은 본문의 {자료링크} 자리에 다운로드 링크를 넣고, 수신자가 링크를 열면 발송내역에 "열람"으로 표시됩니다. 첨부를 켜면 링크 대신 파일이 메일에 붙고(최대 15MB), 열람 표시는 되지 않으며 메일이 커져 발송이 조금 느려집니다.</span></label>
             </div>
           </div>
           <div class="card">
@@ -460,6 +462,10 @@
         </div>
       </div>`;
     const docSel = $('#mDoc', container);
+    // 첨부 여부는 마지막 선택을 기억한다 (이 브라우저에서만)
+    const attachBox = $('#mAttach', container);
+    try { attachBox.checked = localStorage.getItem('wp_attach_file') === '1'; } catch { /* 저장소를 못 쓰는 환경 */ }
+    attachBox.onchange = () => { try { localStorage.setItem('wp_attach_file', attachBox.checked ? '1' : '0'); } catch { /* noop */ } };
     const fillDocs = () => { const ind = $('#mIndustry', container).value; const list = docs.filter(d => !ind || d.industry === ind); docSel.innerHTML = '<option value="">자료 없음</option>' + list.map(d => `<option value="${d.id}">[${esc(d.industry)}] ${esc(d.title)} (${esc(d.filename)})</option>`).join(''); if (list.length) docSel.value = list[0].id; };
     fillDocs();
 
@@ -507,6 +513,7 @@
 
     const payload = () => ({
       kind, industry: $('#mIndustry', container).value, documentId: docSel.value || null,
+      attachFile: !!(docSel.value && $('#mAttach', container).checked),
       includeCompanies: isNews && $('#mComp', container).checked, includeAdvertisers: isNews && $('#mAdv', container).checked,
       includeConsented: isNews && $('#mConsent', container).checked,
       excludeAdvertisers: !isNews && $('#mExAdv', container).checked, manual: $('#mManual', container).value,
@@ -536,7 +543,7 @@
       const to = $('#mTestTo', container).value.trim(); if (!to) return toast('테스트 수신 주소를 입력해 주세요.', 'bad');
       const p = payload();
       $('#mTest', container).disabled = true;
-      try { const r = await api('/mail/test', { method: 'POST', body: { to, subject: p.subject, body: p.body, documentId: p.documentId, senderName: p.senderName, adMark: p.adMark } }); toast(`테스트 메일을 보냈습니다.${r.provider ? ' (' + providerName(r.provider) + ')' : ''}${r.fallback ? ' — Brevo가 거절해 Resend로 보냈습니다: ' + r.fallback : ''}`, r.fallback ? 'warn' : 'ok'); } catch (e) { toast(e.message, 'bad'); }
+      try { const r = await api('/mail/test', { method: 'POST', body: { to, subject: p.subject, body: p.body, documentId: p.documentId, attachFile: p.attachFile, senderName: p.senderName, adMark: p.adMark } }); toast(`테스트 메일을 보냈습니다.${r.provider ? ' (' + providerName(r.provider) + ')' : ''}${r.attached ? ' · PDF 첨부' : ''}${r.fallback ? ' — Brevo가 거절해 Resend로 보냈습니다: ' + r.fallback : ''}`, r.fallback ? 'warn' : 'ok'); } catch (e) { toast(e.message, 'bad'); }
       $('#mTest', container).disabled = false;
     };
     $('#mSend', container).onclick = async () => {
@@ -605,7 +612,7 @@
         <div class="card-head"><div><h2>발송내역</h2><div class="sub">캠페인을 클릭하면 건별 발송 결과와 회신 상태를 관리할 수 있습니다</div></div>
           <div class="inline"><select class="select" id="hKind" style="width:140px"><option value="">전체</option><option value="reference" ${kind === 'reference' ? 'selected' : ''}>레퍼런스</option><option value="newsletter" ${kind === 'newsletter' ? 'selected' : ''}>뉴스레터</option></select><button class="btn btn-sm" id="hRefresh">새로고침</button></div></div>
         <div class="table-wrap"><table><thead><tr><th>일시</th><th>구분</th><th>업종</th><th>제목</th><th>자료</th><th>발송자</th><th class="num">대상</th><th class="num">발송</th><th class="num">실패</th><th class="num">제외</th><th>진행</th><th>상태</th><th></th></tr></thead>
-        <tbody>${list.length ? list.map(c => `<tr style="cursor:pointer" data-open="${c.id}"><td class="small">${dt(c.created_at)}</td><td>${tag(kindName(c.kind), c.kind === 'newsletter' ? 'info' : 'dark')}</td><td>${esc(c.industry || '-')}</td><td><span class="ellipsis" style="max-width:240px">${esc(c.subject)}</span></td><td class="small"><span class="ellipsis" style="max-width:160px">${esc(c.document_title || '-')}</span></td><td class="small">${esc(c.sender_name)}</td><td class="num">${c.total}</td><td class="num">${c.sent}</td><td class="num">${c.failed}</td><td class="num">${c.skipped}</td><td style="width:110px"><div class="progress"><i style="width:${c.total ? (c.sent + c.failed) / c.total * 100 : 100}%"></i></div></td><td>${statusTag(c.status)}${c.status === 'scheduled' && c.scheduled_at ? `<div class="small muted">${dt(c.scheduled_at)}</div>` : ''}${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ''}</td><td class="inline"><a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export" onclick="event.stopPropagation()">엑셀</a><button class="btn btn-xs btn-danger" data-delc="${c.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="13" class="empty">발송 내역이 없습니다.</td></tr>'}</tbody></table></div></div>`;
+        <tbody>${list.length ? list.map(c => `<tr style="cursor:pointer" data-open="${c.id}"><td class="small">${dt(c.created_at)}</td><td>${tag(kindName(c.kind), c.kind === 'newsletter' ? 'info' : 'dark')}</td><td>${esc(c.industry || '-')}</td><td><span class="ellipsis" style="max-width:240px">${esc(c.subject)}</span></td><td class="small"><span class="ellipsis" style="max-width:160px">${esc(c.document_title || '-')}</span>${c.attach_file ? ' <span class="tag info">첨부</span>' : ''}</td><td class="small">${esc(c.sender_name)}</td><td class="num">${c.total}</td><td class="num">${c.sent}</td><td class="num">${c.failed}</td><td class="num">${c.skipped}</td><td style="width:110px"><div class="progress"><i style="width:${c.total ? (c.sent + c.failed) / c.total * 100 : 100}%"></i></div></td><td>${statusTag(c.status)}${c.status === 'scheduled' && c.scheduled_at ? `<div class="small muted">${dt(c.scheduled_at)}</div>` : ''}${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ''}</td><td class="inline"><a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export" onclick="event.stopPropagation()">엑셀</a><button class="btn btn-xs btn-danger" data-delc="${c.id}">삭제</button></td></tr>`).join('') : '<tr><td colspan="13" class="empty">발송 내역이 없습니다.</td></tr>'}</tbody></table></div></div>`;
       $('#hKind', container).onchange = e => { kind = e.target.value; draw(); };
       $('#hRefresh', container).onclick = draw;
       $$('[data-open]', container).forEach(tr => tr.onclick = () => openCampaign(tr.dataset.open, draw));
@@ -619,7 +626,7 @@
     const { campaign: c, sends } = await api('/mail/campaigns/' + id);
     const nSched = sends.filter(s => s.status === 'scheduled').length;
     const nDeliv = sends.filter(s => s.delivered_at).length, nOpen = sends.filter(s => s.doc_opens > 0).length, nUnsub = sends.filter(s => s.unsubscribed_at).length;
-    const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 자료 ${esc(c.document_title || '없음')} · 발송자 ${esc(c.sender_name)}${c.ad_mark ? ' · (광고) 표기' : ''}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
+    const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 자료 ${esc(c.document_title || '없음')}${c.attach_file ? ' (파일 첨부)' : ''} · 발송자 ${esc(c.sender_name)}${c.ad_mark ? ' · (광고) 표기' : ''}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
       <div class="stat-line mb"><span>대상 <b>${c.total}</b></span><span style="color:var(--ok)">발송 <b>${c.sent}</b></span><span style="color:var(--bad)">실패 <b>${c.failed}</b></span><span class="muted">제외 ${c.skipped}</span>${nSched ? `<span style="color:var(--accent-2,#1c8fd1)">예약 <b>${nSched}</b></span>` : ''}<span>${statusTag(c.status)}</span>
         <span class="muted small" title="발송사 웹훅·자료 링크로 확인된 값">전달확인 ${nDeliv} · 자료열람 ${nOpen}${nUnsub ? ` · 수신거부 ${nUnsub}` : ''}</span>
         <span style="flex:1"></span>${nSched ? `<button class="btn btn-xs" id="runNow" title="예약된 건을 지금 보냅니다 (오늘 한도가 남아 있어야 실제로 나갑니다)">예약 건 지금 발송</button>` : ''}${c.failed ? `<button class="btn btn-xs" id="retry">실패 건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>

@@ -5,8 +5,14 @@
 //   보류(hiworks): 하이웍스 SMTP. 정보만 보관하고 쓰지 않는다.
 const nodemailer = require('nodemailer');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { db, blockedSets, isBlocked, normalizeEmail, getConfig } = require('../db');
+const { UPLOAD_DIR } = require('../paths');
 const P = require('./providers');
+
+// 자료를 파일로 첨부할 때의 크기 상한 (Gmail 25MB · 중계 Worker 24MB 안에서 base64 팽창분을 감안)
+const ATTACH_MAX_BYTES = 15 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // 설정
@@ -150,6 +156,23 @@ function stripDocLink(body) {
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n');
 }
+// 자료를 파일로 첨부할 때 쓰는 파일 정보 (파일이 없으면 null)
+function docFile(doc) {
+  if (!doc || !doc.stored) return null;
+  const p = path.join(UPLOAD_DIR, doc.stored);
+  let size = Number(doc.size) || 0;
+  try { size = fs.statSync(p).size; } catch { return null; }
+  return { filename: doc.filename || `${doc.title || '자료'}.pdf`, path: p, contentType: doc.mime || 'application/pdf', size };
+}
+// 첨부 모드: 링크 줄은 빼고, 본문에 첨부 안내가 없으면 한 줄 붙인다
+function ensureDocAttach(body, doc) {
+  // 양식의 링크 안내 문장을 첨부 안내로 바꾼 뒤 {자료링크} 줄을 뺀다
+  const b = stripDocLink(String(body || '')
+    .replace(/아래 링크로 보내드립니다/g, '첨부 파일로 보내드립니다')
+    .replace(/아래 링크에서 ([^\n.]{1,30}?)(을|를)? ?확인해 ?주세요\.?/g, '첨부한 $1$2 확인해 주세요.'));
+  if (/첨부/.test(b)) return b;
+  return b.trimEnd() + `\n\n▶ ${doc.title || '회사소개서'}를 파일로 첨부합니다. (${doc.filename || 'PDF'})`;
+}
 const URL_RE = /(https?:\/\/[^\s<>"']+[^\s<>"'.,)])/g;
 function bodyToHtml(body, vars, footerHtml = '') {
   const t = applyTemplate(body, vars);
@@ -165,26 +188,41 @@ function footerParts(mc, unsubUrl) {
 const AD_MARK = /^\s*\(광고\)/;
 
 // 발송 1건의 제목·본문. s = sends 행, camp = campaigns 행, doc = documents 행(없으면 null)
+// camp.attach_file 이 1이면 자료를 다운로드 링크 대신 파일로 첨부한다 (attachment 에 파일 정보가 들어간다)
 function buildContent(camp, s, doc, mc, { test = false } = {}) {
-  const docUrl = doc ? docLink(doc.id, s.id || 0) : '';
+  const attachment = doc && camp.attach_file ? docFile(doc) : null;
+  const docUrl = doc && !attachment ? docLink(doc.id, s.id || 0) : '';
   const unsubUrl = unsubLink(s.id || 0, s.email);
   const vars = mailVars({ company: s.company_name, contact: s.contact_name, industry: s.industry, sender: camp.sender_name || mc.fromName, docUrl, unsubUrl });
   let subject = applyTemplate(camp.subject, vars);
   if (camp.ad_mark && !AD_MARK.test(subject)) subject = '(광고) ' + subject;
   if (test) subject = '[테스트] ' + subject;
-  const body = doc ? ensureDocLink(camp.body, doc.title) : stripDocLink(camp.body);
+  const body = attachment ? ensureDocAttach(camp.body, doc) : (doc ? ensureDocLink(camp.body, doc.title) : stripDocLink(camp.body));
   const foot = footerParts(mc, unsubUrl);
   return {
     subject,
     html: bodyToHtml(body, vars, foot.html),
     text: applyTemplate(body, vars).replace(/<[^>]+>/g, '') + foot.text,
+    attachment,
   };
+}
+// 첨부 발송이 가능한지 미리 확인 (파일 유무·크기). 문제가 있으면 안내 문장을 돌려준다.
+function attachProblem(doc) {
+  const f = docFile(doc);
+  if (!f) return `첨부할 파일을 찾을 수 없습니다 (${doc && doc.filename ? doc.filename : '자료'}). 관리 › 자료에서 파일을 다시 올려 주세요.`;
+  if (f.size > ATTACH_MAX_BYTES) return `첨부 파일이 너무 큽니다 (${(f.size / 1048576).toFixed(1)}MB, 최대 ${ATTACH_MAX_BYTES / 1048576}MB). 파일을 줄이거나 다운로드 링크로 보내 주세요.`;
+  return '';
+}
+// nodemailer 메일 객체에 첨부를 붙인다. placeholder 를 주면 실제 파일 대신 그 바이트를 넣는다 (중계 공통 첨부용)
+function withAttachment(mail, attachment, placeholder) {
+  if (!attachment) return mail;
+  return { ...mail, attachments: [{ filename: attachment.filename, contentType: attachment.contentType, ...(placeholder ? { content: placeholder } : { path: attachment.path }) }] };
 }
 
 // ---------------------------------------------------------------------------
 // 캠페인 생성: recipients = [{email, name, company_id, industry, contact_name, website}]
 // ---------------------------------------------------------------------------
-function createCampaign({ kind, industry, document, senderName, senderEmail, subject, body, recipients, excludeAdvertisers, adMark }) {
+function createCampaign({ kind, industry, document, senderName, senderEmail, subject, body, recipients, excludeAdvertisers, adMark, attachFile }) {
   const sets = blockedSets();
   const advDomains = new Set(), advNames = new Set(), advEmails = new Set();
   if (excludeAdvertisers) {
@@ -196,12 +234,12 @@ function createCampaign({ kind, industry, document, senderName, senderEmail, sub
     }
   }
   const seen = new Set();
-  const insertCampaign = db.prepare(`INSERT INTO campaigns(kind, industry, document_id, document_title, sender_name, sender_email, subject, body, total, status, ad_mark)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`);
+  const insertCampaign = db.prepare(`INSERT INTO campaigns(kind, industry, document_id, document_title, sender_name, sender_email, subject, body, total, status, ad_mark, attach_file)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`);
   const insertSend = db.prepare(`INSERT INTO sends(campaign_id, company_id, company_name, email, industry, status, error, contact_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
   db.exec('BEGIN');
   try {
-    const r = insertCampaign.run(kind, industry || '', document ? document.id : null, document ? document.title : '', senderName || '', senderEmail || '', subject, body || '', 0, adMark ? 1 : 0);
+    const r = insertCampaign.run(kind, industry || '', document ? document.id : null, document ? document.title : '', senderName || '', senderEmail || '', subject, body || '', 0, adMark ? 1 : 0, attachFile && document ? 1 : 0);
     const cid = Number(r.lastInsertRowid);
     let total = 0, skipped = 0;
     for (const rc of recipients) {
@@ -242,6 +280,10 @@ async function runCampaign(cid) {
     const camp = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(cid);
     if (!camp) return;
     const doc = camp.document_id ? db.prepare('SELECT * FROM documents WHERE id = ?').get(camp.document_id) : null;
+    if (camp.attach_file && doc) {
+      const problem = attachProblem(doc);
+      if (problem) { setCampaignError(cid, problem); return; }
+    }
     db.prepare("UPDATE campaigns SET status = 'sending', error = '' WHERE id = ?").run(cid);
     if (mailProvider() === 'api') await runApiCampaign(cid, camp, doc);
     else await runSmtpCampaign(cid, camp, doc);
@@ -411,10 +453,10 @@ function relaySender(SMTP) {
       if (!raw.endsWith('\r\n')) raw += '\r\n';
       return call('/send', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': info.envelope.from, 'X-Rcpt-To': info.envelope.to.join(',') }, Buffer.from(raw, 'latin1'));
     },
-    async sendBatch(from, messages) {
+    async sendBatch(from, messages, shared = null) {
       const meta = Buffer.from(JSON.stringify({ messages }), 'utf8');
       const head = Buffer.alloc(4); head.writeUInt32BE(meta.length);
-      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, Buffer.concat([head, meta]));
+      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, Buffer.concat(shared ? [head, meta, shared] : [head, meta]));
     },
     close() {},
   };
@@ -463,11 +505,17 @@ async function runSmtpCampaign(cid, camp, doc) {
   const fromName = camp.sender_name || mc.fromName;
   const replyTo = (camp.sender_email && camp.sender_email !== SMTP.from ? camp.sender_email : mc.replyTo) || undefined;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const buildMail = (s) => {
+  const buildMail = (s, placeholder) => {
     const c = buildContent(camp, s, doc, mc);
     const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(mc.from).split('@')[1] || 'weplatform.kr'}>`;
-    return { messageId, from: `"${fromName}" <${SMTP.from}>`, to: s.email, replyTo, subject: c.subject, html: c.html, text: c.text };
+    return withAttachment({ messageId, from: `"${fromName}" <${SMTP.from}>`, to: s.email, replyTo, subject: c.subject, html: c.html, text: c.text }, c.attachment, placeholder);
   };
+  // 중계 묶음 발송의 공통 첨부: 파일을 한 번만 base64로 만들어 묶음마다 한 번씩만 전송한다.
+  // 각 메일은 자리표시 바이트로 MIME을 만든 뒤 그 자리에서 둘로 쪼개고(pre/post), Worker가 사이에 공통 첨부를 끼워 보낸다.
+  const attachment = camp.attach_file && doc ? docFile(doc) : null;
+  const placeholder = attachment ? crypto.randomBytes(48) : null;              // base64 64자 → 한 줄
+  const placeholderB64 = placeholder ? placeholder.toString('base64') : '';
+  const sharedAttachment = attachment ? Buffer.from(fs.readFileSync(attachment.path).toString('base64').match(/.{1,76}/g).join('\r\n'), 'latin1') : null;
   let aborted = false;
   const stop = (reason) => { if (!aborted) setCampaignError(cid, reason); aborted = true; };
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
@@ -484,17 +532,19 @@ async function runSmtpCampaign(cid, camp, doc) {
         if (cooldownUntil > Date.now()) await sleep(cooldownUntil - Date.now());
         if (!pending.length) return;
         const chunk = pending.splice(0, chunkSize);
-        const mails = chunk.map(buildMail);
+        const mails = chunk.map((s) => buildMail(s, placeholder));
         const messages = [];
         for (const mail of mails) {
           const info = await mimeBuilder.sendMail(mail);
           let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
           if (!raw.endsWith('\r\n')) raw += '\r\n';
-          messages.push({ to: mail.to, pre: raw, post: '', shared: false });
+          const at = placeholderB64 ? raw.indexOf(placeholderB64) : -1;
+          if (at >= 0) messages.push({ to: mail.to, pre: raw.slice(0, at), post: raw.slice(at + placeholderB64.length), shared: true });
+          else messages.push({ to: mail.to, pre: raw, post: '', shared: false });
         }
         tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
         let res;
-        try { res = await t.sendBatch(SMTP.from, messages); }
+        try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null); }
         catch (e) {
           const reason = explainSmtpError(e);
           if (isFatal(e, reason)) { stop(reason); return; }
@@ -578,10 +628,11 @@ async function verifySmtp() {
   return verifyProvider(mailProvider());
 }
 
-async function sendTestMail({ to, subject, body, document, senderName, adMark, via }) {
+async function sendTestMail({ to, subject, body, document, senderName, adMark, via, attachFile }) {
   const mc = mailConfig();
   const fake = { id: 0, email: to, company_name: '테스트업체', contact_name: '홍길동', industry: '테스트' };
-  const camp = { subject: subject || '(제목 없음)', body: body || '', sender_name: senderName || mc.fromName, ad_mark: adMark ? 1 : 0, kind: 'test' };
+  const camp = { subject: subject || '(제목 없음)', body: body || '', sender_name: senderName || mc.fromName, ad_mark: adMark ? 1 : 0, kind: 'test', attach_file: attachFile && document ? 1 : 0 };
+  if (camp.attach_file) { const problem = attachProblem(document); if (problem) throw new Error(problem); }
   const c = buildContent(camp, fake, document || null, mc, { test: true });
   const provider = mailProvider();
   if (provider === 'api') {
@@ -601,18 +652,18 @@ async function sendTestMail({ to, subject, body, document, senderName, adMark, v
       }
       throw e;
     }
-    return { provider: pick, id: r[0] && r[0].id };
+    return { provider: pick, id: r[0] && r[0].id, attached: !!c.attachment };
   }
   const t = getTransporter();
   const SMTP = smtpConfig();
-  try { await t.sendMail({ from: `"${camp.sender_name}" <${SMTP.from}>`, to, replyTo: mc.replyTo || undefined, subject: c.subject, html: c.html, text: c.text }); }
+  try { await t.sendMail(withAttachment({ from: `"${camp.sender_name}" <${SMTP.from}>`, to, replyTo: mc.replyTo || undefined, subject: c.subject, html: c.html, text: c.text }, c.attachment)); }
   catch (e) { throw new Error(explainSmtpError(e)); }
-  return { provider };
+  return { provider, attached: !!c.attachment };
 }
 
 module.exports = {
   mailProvider, mailConfig, smtpConfig, mailStatus, smtpStatus, publicUrl,
   createCampaign, runCampaign, startScheduler, sendTestMail, verifySmtp, verifyProvider,
-  applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError,
+  applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError, attachProblem, ATTACH_MAX_BYTES,
   quotaStatus: P.quotaStatus,
 };
