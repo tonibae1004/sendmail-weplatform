@@ -526,9 +526,9 @@ async function runSmtpCampaign(cid, camp, doc) {
     const pending = queue.slice();
     const attempts = new Map();
     // 묶음 크기: 첨부가 있으면 메일 하나에 수십 초가 걸리므로(10MB ≈ 1분) 중계 요청 하나가 시간 제한 안에 끝나게 작게 잡는다
-    const perMailMs = 1500 + (attachment ? attachment.size / 1048576 * 6500 : 0);
+    const perMailMs = Math.ceil(1500 + (attachment ? attachment.size / 1048576 * 6500 : 0));
     const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / SMTP.concurrency), Math.floor(150000 / perMailMs)));
-    const batchTimeoutMs = Math.max(180000, 60000 + chunkSize * perMailMs * 2);
+    const batchTimeoutMs = Math.ceil(Math.max(180000, 60000 + chunkSize * perMailMs * 2));   // AbortSignal.timeout 은 정수만 받는다
     let cooldownUntil = 0, stalls = 0;
     async function worker() {
       while (!aborted) {
