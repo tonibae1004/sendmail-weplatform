@@ -44,6 +44,22 @@
 - 모든 메일 하단에 `MAIL_FOOTER`(상호 · 연락처 · 주소)와 수신거부 링크가 붙습니다. "(광고)" 표기는 발송 화면의 체크박스로 켭니다.
 - 토큰은 `SESSION_SECRET`으로 서명하므로 이 값을 바꾸면 이미 보낸 링크는 열리지 않습니다.
 
+## 회신 → 구글 시트 자동 정리
+
+발송한 메일에 회신이 오면 본문에서 **기업명 · 성함 · 연락처 · 홈페이지 · 월 예산 · 문의내용**을 뽑아 [인입광고주 리스트 시트](https://docs.google.com/spreadsheets/d/1JNVXrgs1R47ToWo0czofYJh2XONHjfyeH0e4mx8PVUo)에 한 줄씩 자동 추가합니다.
+
+- 흐름: Gmail 받은편지함 확인(5분 간격) → 회신 감지(`src/services/inbox.js`) → 항목 추출 + 대기열(`sheet_queue`) → 시트에 붙인 Apps Script 웹앱으로 POST(`src/services/reply-sheet.js`) → 헤더 아래 첫 빈 행에 기록(`scripts/reply-sheet.gs`).
+- 추출 규칙: 본문에 `성함: ○○○` `연락처: 010-…` `홈페이지: …` `월 예산: …` 같은 라벨이 있으면 그대로, 없으면 발송 당시 업체명 · 보낸 사람 이름 · 본문 속 휴대폰/전화번호 · 링크 · "예산 … 만원" 문장을 찾아 채웁니다. 못 찾은 칸은 비워 두고, 연락처가 없으면 회신 이메일 주소를 넣습니다. 문의내용은 인용(원문) 앞부분만 최대 2,000자.
+- 수신거부 회신은 시트에 올리지 않고 영업정지 리스트로 갑니다. 같은 메일은 한 번만 올라가며, 전송 실패는 대기열에 남아 다음 수신 확인 때 자동 재시도합니다(관리 화면에서 "대기 건 지금 보내기" · "실패 건 다시 시도").
+- `REPLY_SHEET_KINDS=reply,inquiry` 로 바꾸면 contact@ 로 직접 온 문의 메일도 시트에 올립니다.
+
+**설정 (한 번만)**
+
+1. 스프레드시트 열기 → **확장 프로그램 › Apps Script** → `scripts/reply-sheet.gs` 내용을 붙여 넣고 맨 위 `TOKEN`을 긴 임의 문자열로 바꿔 저장.
+2. **배포 › 새 배포 › 웹 앱** — 실행 주체 "나", 액세스 권한 **"모든 사용자"** → 배포 → 권한 승인 → **웹 앱 URL**(`…/exec`) 복사.
+3. 사이트 **관리 › API 관리 › 회신 → 구글 시트 자동 정리**에 웹 앱 URL과 토큰 입력 → 저장 → **웹앱 연결 테스트** (시트 이름 · 헤더 · 현재 행 수가 보이면 정상). Render 환경변수 `REPLY_SHEET_WEBAPP_URL` / `REPLY_SHEET_TOKEN`으로도 넣을 수 있습니다.
+4. 시트는 3행 헤더(`기업명 · 성함 · 연락처 · 홈페이지 · 월 예산 · 문의내용 · 컨택 부서`) 구조를 그대로 쓰며, 헤더 글자가 있는 행을 자동으로 찾으므로 위쪽 안내 문구나 열 순서가 바뀌어도 동작합니다. "컨택 부서"는 비워 두므로 담당자가 채웁니다.
+
 ## 웹훅
 
 - `POST /api/webhooks/brevo?token=…`, `POST /api/webhooks/resend?token=…` (토큰 없으면 401). 주소는 **관리 › API 관리 › 4. 웹훅**에 표시되며 "토큰 새로 만들기"로 재발급할 수 있습니다.
@@ -75,6 +91,7 @@ npm start                # http://localhost:3000
 | `SMTP_*` / `POP3_*` / `MAIL_RELAY_*` / `MAIL_CONCURRENCY` / `MAIL_SEND_INTERVAL_MS` | 하이웍스 · SMTP 중계 (비상용) |
 | `DATA_STORE_KEY` / `DATA_STORE_URL` / `DATA_STORE_SECRET` | Cloudflare D1 데이터 보관 (`weplatform-sendmail`) |
 | `NAVER_CLIENT_ID` / `NAVER_CLIENT_SECRET` / `BLOCKED_SHEET_CSV` / `ADVERTISER_SHEET_CSV` | DB 수집 · 시트 동기화 |
+| `REPLY_SHEET_WEBAPP_URL` / `REPLY_SHEET_TOKEN` / `REPLY_SHEET_KINDS` / `REPLY_SHEET_URL` | 회신 → 인입광고주 시트 자동 정리 (Apps Script 웹앱) |
 | `ADMIN_ID` / `ADMIN_PASSWORD` / `SESSION_SECRET` / `DATA_DIR` / `TZ` | 로그인 · 세션 · 데이터 폴더 · 시간대 |
 
 모든 메일 · API 관련 값은 **관리 › API 관리** 화면에서도 저장할 수 있으며 환경변수보다 우선합니다.

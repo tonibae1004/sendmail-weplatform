@@ -2,6 +2,7 @@
 const { simpleParser } = require('mailparser');
 const { Pop3, RelayPop3 } = require('./pop3');
 const { db, getConfig, setSetting, getSetting, normalizeEmail, splitEmails } = require('../db');
+const replySheet = require('./reply-sheet');   // 회신 · 문의 → 구글 시트("인입광고주 리스트") 자동 정리
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS inbox (
@@ -116,6 +117,18 @@ function isAutomated(fromEmail, parsed) {
     || ['list', 'list-unsubscribe', 'list-id', 'x-autoreply', 'x-autorespond'].some((n) => parsed.headers && parsed.headers.has(n));
 }
 
+// 회신 본문 중 인용(원문) 앞부분만 — 우리 메일 하단의 "수신거부" 안내 문구가 인용돼 들어와도 오인하지 않게 한다
+function replyHead(text) {
+  const out = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (/^\s*>/.test(line) || /^\s*-{2,}\s*$/.test(line) || /(wrote:|작성:|Original Message|원본 메시지|보낸 사람:|^\s*From:)/i.test(line)) break;
+    out.push(line);
+    if (out.join(' ').length > 300) break;
+  }
+  return out.join(' ').slice(0, 300);
+}
+const UNSUB_RE = /수신\s*거부|수신\s*거절|unsubscribe|그만\s*보내/i;
+
 // 한 통 처리 → inbox 행 삽입, 회신/반송/문의를 반영
 // opts.alsoOwn: 우리 쪽 주소로 취급할 추가 주소(보낸 사람 주소 등)
 // opts.inquiryTo: 이 주소(공식 발송·문의 주소)로 온 일반 메일은 "문의"로 기록하고 고객 관리에 신규 건으로 등록
@@ -171,7 +184,14 @@ function processMessage(uidl, parsed, ownAddress, opts = {}) {
         if (hit && (!hit.sent_at || received >= hit.sent_at)) { s = hit; replyFrom = a; break; }
       }
     }
-    if (s) {
+    if (s && (UNSUB_RE.test(subject) || UNSUB_RE.test(replyHead(text)))) {
+      // "수신거부" 회신 · 메일 앱의 수신거부 버튼(List-Unsubscribe mailto) → 거절 처리 + 영업정지 리스트 자동 등록
+      kind = 'reply';
+      sendId = s.id; campaignId = s.campaign_id; company = s.company_name;
+      db.prepare("UPDATE sends SET reply_status = CASE WHEN reply_status IN ('미응답', '회신') THEN '거절' ELSE reply_status END, reply_memo = ?, replied_at = COALESCE(replied_at, ?), unsubscribed_at = COALESCE(unsubscribed_at, ?) WHERE id = ?")
+        .run('자동 반영: 수신거부(회신)', received, received, s.id);
+      require('./webhooks').blockEmail(replyFrom, '수신거부(회신)', company);
+    } else if (s) {
       kind = 'reply';
       sendId = s.id; campaignId = s.campaign_id; company = s.company_name;
       if (s.reply_status === '미응답') {
@@ -181,6 +201,9 @@ function processMessage(uidl, parsed, ownAddress, opts = {}) {
       const r = db.prepare("INSERT INTO inquiries(type, company, name, email, industry, message, source, status) VALUES ('회신', ?, ?, ?, ?, ?, 'mail', '신규')")
         .run(company || fromName, fromName, replyFrom, s.industry || '', `[${subject}]\n${snippet}`);
       inquiryId = Number(r.lastInsertRowid);
+      // 구글 시트 대기열에 추가 (기업명 · 성함 · 연락처 · 홈페이지 · 월 예산 · 문의내용 추출) — 실패해도 수신 처리는 계속
+      try { replySheet.queueReply({ uidl, kind: 'reply', text, subject, fromName, fromEmail: replyFrom, received, send: s }); }
+      catch (e) { console.error('[reply-sheet] 대기열 추가 실패', e.message); }
     }
   }
 
@@ -192,6 +215,9 @@ function processMessage(uidl, parsed, ownAddress, opts = {}) {
       const r = db.prepare("INSERT INTO inquiries(type, company, name, email, industry, message, source, status) VALUES ('문의', ?, ?, ?, '', ?, 'mail', '신규')")
         .run(fromName, fromName, fromEmail, `[${subject}]\n${snippet}`);
       inquiryId = Number(r.lastInsertRowid);
+      // 문의 메일도 시트에 올릴지는 설정(REPLY_SHEET_KINDS에 inquiry 포함)으로 정한다
+      try { replySheet.queueReply({ uidl, kind: 'inquiry', text, subject, fromName, fromEmail, received, send: null }); }
+      catch (e) { console.error('[reply-sheet] 대기열 추가 실패', e.message); }
     }
   }
   if (kind === 'other' && opts.repliesOnly) return 'ignored';
@@ -382,6 +408,7 @@ async function fetchInbox() {
     const message = cfg.provider === 'gmail' ? await fetchGmail(cfg, result) : await fetchHiworks(cfg, result);
     setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
     setSetting('INBOX_LAST_RESULT', message);
+    replySheet.flushSoon();                        // 새로 쌓인 회신 · 문의를 구글 시트로 전송 (백그라운드)
     return result;
   } catch (e) {
     setSetting('INBOX_LAST_CHECK', toLocal(new Date()));

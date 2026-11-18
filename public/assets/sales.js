@@ -254,6 +254,7 @@ window.WP_EXT = function (WP) {
     const draw = async () => {
       const d = await api('/settings');
       const st = await api('/storage').catch(() => ({ enabled: false, error: '보관 상태를 확인하지 못했습니다.' }));
+      const rs = await api('/reply-sheet?limit=8').catch(() => ({ status: { configured: false }, recent: [] }));
       const when = (iso) => { const t = new Date(iso); return isNaN(t) ? '-' : t.toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
       const by = (...groups) => d.fields.filter(f => groups.includes(f.group));
       const field = (key) => d.fields.find(f => f.key === key) || {};
@@ -322,6 +323,22 @@ window.WP_EXT = function (WP) {
           ${card('네이버 검색 API', 'DB수집 › 네이버 플랫폼 수집에 사용 (네이버 개발자센터 › 애플리케이션 › 검색 API)', by('naver'), testBtn('testNaver', '네이버 API 테스트'))}
           ${card('구글 시트 연동', '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', by('sheets'), testBtn('testSheet', '시트 연결 테스트'))}
 
+          ${(() => { const s = rs.status || {}; const sheetLink = `<a href="${esc(s.sheetUrl || field('REPLY_SHEET_URL').def || '#')}" target="_blank" rel="noopener">인입광고주 리스트 시트 ↗</a>`;
+            const statusLine = s.configured
+              ? `${s.hasToken ? '' : '<span class="tag warn">토큰 미설정</span> '}시트에 올린 ${fmt(s.sent)}건 · 대기 ${fmt(s.queued)}건 · 실패 <b${s.failed ? ' style="color:var(--bad)"' : ''}>${fmt(s.failed)}</b>건${s.lastResult ? ` · 마지막 전송: ${esc(s.lastResult)}` : ''}`
+              : '<b>웹앱 주소가 설정되지 않았습니다</b> — 아래 안내대로 Apps Script 를 배포하고 주소를 넣어 주세요';
+            const rows = (rs.recent || []).map(r => `<tr><td class="small muted">${esc(r.created_at || '')}</td><td>${esc(r.payload.기업명 || '')}</td><td>${esc(r.payload.성함 || '')}</td><td>${esc(r.payload.연락처 || '')}</td><td class="small">${esc((r.payload.문의내용 || '').slice(0, 60))}${(r.payload.문의내용 || '').length > 60 ? '…' : ''}</td><td>${r.status === 'sent' ? tag('완료', 'ok') : r.status === 'failed' ? tag('실패', 'bad') : tag('대기', 'info')}${r.error && r.status !== 'sent' ? `<div class="small muted" title="${esc(r.error)}">${esc(r.error.slice(0, 50))}</div>` : ''}</td></tr>`).join('');
+            return card('회신 → 구글 시트 자동 정리', `발송한 메일에 회신이 오면 본문에서 <b>기업명 · 성함 · 연락처 · 홈페이지 · 월 예산 · 문의내용</b>을 뽑아 ${sheetLink} 에 자동으로 한 줄씩 추가합니다`, by('replysheet'),
+              testBtn('testReplySheet', '웹앱 연결 테스트') + testBtn('flushReplySheet', '대기 건 지금 보내기') + (s.failed ? testBtn('retryReplySheet', '실패 건 다시 시도') : ''),
+              `<div class="note ${s.configured ? '' : 'warn'}" style="margin-top:12px">${statusLine}</div>` +
+              (rows ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>감지 시각</th><th>기업명</th><th>성함</th><th>연락처</th><th>문의내용</th><th>시트</th></tr></thead><tbody>${rows}</tbody></table></div>` : '') +
+              ul([
+                '<b>설정 방법</b>: 스프레드시트 열기 → 메뉴 <b>확장 프로그램 › Apps Script</b> → 프로젝트 폴더의 <code>scripts/reply-sheet.gs</code> 내용을 붙여 넣고 맨 위 <code>TOKEN</code> 값을 아무 긴 문자열로 바꿔 저장 → <b>배포 › 새 배포 › 웹 앱</b> (실행 주체: 나 · 액세스 권한: <b>모든 사용자</b>) → 생성된 <b>웹 앱 URL</b>(…/exec)과 토큰을 위 칸에 넣고 저장 → "웹앱 연결 테스트".',
+                '회신 본문에 "성함: ○○○ / 연락처: 010-… / 홈페이지: … / 월 예산: …" 처럼 적혀 있으면 그대로 뽑고, 없으면 발송 당시 업체명 · 보낸 사람 이름 · 본문 속 전화번호 · 링크 · 금액 문장을 찾아 채웁니다. 못 찾은 칸은 비워 두므로 시트에서 보고 보완하면 됩니다. 연락처가 없으면 회신 이메일 주소를 넣습니다.',
+                '"수신거부" 회신은 시트에 올리지 않고 영업정지 리스트로 갑니다. 같은 메일은 한 번만 올라가며, 전송이 실패하면 대기열에 남아 다음 수신 확인(5분 간격) 때 자동으로 다시 보냅니다.',
+              ]));
+          })()}
+
           <div class="inline"><button class="btn btn-primary" type="submit">설정 저장</button><button class="btn" type="button" id="apiReset">저장된 API 설정 모두 지우기</button><span class="small muted" id="setMsg"></span></div>
         </form>`;
       $('#apiReset', container).onclick = async () => {
@@ -364,6 +381,9 @@ window.WP_EXT = function (WP) {
       });
       runTest('testNaver', async () => { const r = await api('/settings/test-naver', { method: 'POST', body: { keyword: '화장품' } }); return `정상 — "화장품" 검색 결과 판매처 ${r.found}곳 (예: ${r.sample.map(x => x.name).join(', ')})`; });
       runTest('testSheet', async () => { const a = await api('/settings/test-sheet', { method: 'POST', body: { which: 'blocked' } }); const b = await api('/settings/test-sheet', { method: 'POST', body: { which: 'advertisers' } }); return `영업정지 시트 ${fmt(a.rows)}행 · 기광고주 시트 ${fmt(b.rows)}행 읽기 성공`; });
+      runTest('testReplySheet', async () => { const r = await api('/settings/test-reply-sheet', { method: 'POST', body: {} }); return `연결 성공 — 시트 "${r.sheet || ''}" · 헤더 ${(r.header || []).join(' · ')} · 현재 ${fmt(r.rows || 0)}행`; });
+      runTest('flushReplySheet', async () => { const r = await api('/reply-sheet/flush', { method: 'POST', body: {} }); setTimeout(draw, 300); if (r.skipped) return r.message; return r.failed ? `실패: ${r.message}` : `${fmt(r.sent)}건 전송 · 대기 ${fmt(r.pending)}건`; });
+      runTest('retryReplySheet', async () => { const r = await api('/reply-sheet/flush', { method: 'POST', body: { retryFailed: true } }); setTimeout(draw, 300); if (r.skipped) return r.message; return r.failed ? `실패: ${r.message}` : `${fmt(r.sent)}건 전송 · 대기 ${fmt(r.pending)}건`; });
     };
     await draw();
   };

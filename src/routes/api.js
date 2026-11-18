@@ -650,6 +650,11 @@ const SETTING_FIELDS = [
   { key: 'NAVER_CLIENT_SECRET', group: 'naver', label: '네이버 Client Secret', secret: true },
   { key: 'BLOCKED_SHEET_CSV', group: 'sheets', label: '영업정지 리스트 시트 CSV URL', secret: false },
   { key: 'ADVERTISER_SHEET_CSV', group: 'sheets', label: '기광고주 시트 CSV URL', secret: false },
+  // 회신 → 구글 시트(인입광고주 리스트) 자동 정리
+  { key: 'REPLY_SHEET_WEBAPP_URL', group: 'replysheet', label: 'Apps Script 웹 앱 URL (…/exec)', secret: false },
+  { key: 'REPLY_SHEET_TOKEN', group: 'replysheet', label: '웹앱 비밀 토큰 (코드의 TOKEN 값)', secret: true },
+  { key: 'REPLY_SHEET_KINDS', group: 'replysheet', label: '올릴 메일 종류 (reply 또는 reply,inquiry)', secret: false, def: 'reply' },
+  { key: 'REPLY_SHEET_URL', group: 'replysheet', label: '스프레드시트 링크 (표시용)', secret: false, def: 'https://docs.google.com/spreadsheets/d/1JNVXrgs1R47ToWo0czofYJh2XONHjfyeH0e4mx8PVUo' },
 ];
 const MASK = '********';
 function maskValue(v) { if (!v) return ''; return v.length > 4 ? MASK + v.slice(-4) : MASK; }
@@ -686,7 +691,7 @@ router.post('/settings/test-gmail-send', wrap(async (req, res) => {
 // API 관리에 저장된 값을 모두 지운다 (화면에서 저장한 값만 지워지며 환경변수·발송 내역·업체 DB는 그대로).
 // seed: 지운 뒤 채워 둘 값 (비밀번호는 넣지 않는다)
 function resetApiSettings(seed = {}) {
-  const keys = [...SETTING_FIELDS.map((f) => f.key), 'GMAIL_IMAP_STATE', 'INBOX_LAST_CHECK', 'INBOX_LAST_RESULT'];
+  const keys = [...SETTING_FIELDS.map((f) => f.key), 'GMAIL_IMAP_STATE', 'INBOX_LAST_CHECK', 'INBOX_LAST_RESULT', 'REPLY_SHEET_LAST_RESULT'];
   for (const k of keys) deleteSetting(k);
   for (const [k, v] of Object.entries(seed)) setSetting(k, v);
   return keys.length;
@@ -725,6 +730,19 @@ router.post('/settings/test-sheet', wrap(async (req, res) => {
   const rows = await fetchSheetCsv(req.body.url || getConfig(which));
   res.json({ ok: true, rows: rows.length, header: rows[0] || [] });
 }));
+
+// ---------- 회신 → 구글 시트(인입광고주 리스트) ----------
+const replySheet = require('../services/reply-sheet');
+router.post('/settings/test-reply-sheet', wrap(async (req, res) => res.json({ ok: true, ...(await replySheet.testConnection()) })));
+router.get('/reply-sheet', (req, res) => res.json({ status: replySheet.status(), recent: replySheet.recent(Number(req.query.limit) || 30) }));
+// 대기 건 지금 보내기 (retryFailed: 실패로 표시된 건도 다시 시도)
+router.post('/reply-sheet/flush', wrap(async (req, res) => res.json(await replySheet.flushQueue({ retryFailed: !!(req.body && req.body.retryFailed) }))));
+// 본문 추출 미리보기 (양식 점검용): { text, subject, fromName, fromEmail }
+router.post('/reply-sheet/preview', (req, res) => {
+  const b = req.body || {};
+  res.json(replySheet.extractFields({ text: String(b.text || ''), subject: String(b.subject || ''), fromName: String(b.fromName || ''), fromEmail: String(b.fromEmail || ''), received: '' }));
+});
+router.delete('/reply-sheet/:id', (req, res) => { db.prepare('DELETE FROM sheet_queue WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
 
 // ---------- 수신함 (POP3) ----------
 router.get('/inbox', (req, res) => {
