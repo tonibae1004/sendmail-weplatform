@@ -641,8 +641,8 @@ const SETTING_FIELDS = [
   // Gmail SMTP 보조 발송용 (Render에서는 중계 Worker 필요)
   { key: 'MAIL_CONCURRENCY', group: 'relay', label: 'SMTP 동시 접속 수 (1~10)', secret: false, def: '8' },
   { key: 'MAIL_SEND_INTERVAL_MS', group: 'relay', label: 'SMTP 발송 간격 (ms, 직접 접속할 때만)', secret: false, def: '200' },
-  { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (Gmail·하이웍스 SMTP용. API 발송에는 불필요)', secret: false },
-  { key: 'MAIL_RELAY_SECRET', group: 'relay', label: '중계 비밀키 (Worker의 RELAY_SECRET과 동일)', secret: true },
+  { key: 'MAIL_RELAY_URL', group: 'relay', label: '중계 서버 주소 (Gmail·하이웍스 SMTP용. 비우면 데이터 보관소 주소 DATA_STORE_URL을 그대로 사용)', secret: false },
+  { key: 'MAIL_RELAY_SECRET', group: 'relay', label: '중계 비밀키 (Worker의 RELAY_SECRET. 비우면 DATA_STORE_SECRET을 그대로 사용)', secret: true },
   // 그 외 연동
   { key: 'NAVER_CLIENT_ID', group: 'naver', label: '네이버 Client ID', secret: false },
   { key: 'NAVER_CLIENT_SECRET', group: 'naver', label: '네이버 Client Secret', secret: true },

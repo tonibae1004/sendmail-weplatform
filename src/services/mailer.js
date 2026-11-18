@@ -59,8 +59,9 @@ function smtpConfig() {
     replyTo: mc.replyTo,
     interval: (() => { const v = String(getConfig('MAIL_SEND_INTERVAL_MS')).trim(); return v === '' || isNaN(Number(v)) ? 200 : Math.max(0, Number(v)); })(),
     concurrency: (() => { const v = Number(getConfig('MAIL_CONCURRENCY')); return Math.min(10, Math.max(1, Number.isFinite(v) && v > 0 ? Math.floor(v) : (gmail ? 8 : 2))); })(),
-    relayUrl: getConfig('MAIL_RELAY_URL').replace(/\/+$/, ''),
-    relaySecret: getConfig('MAIL_RELAY_SECRET'),
+    // 중계 Worker는 데이터 보관소(DATA_STORE_*)와 같은 Worker·같은 비밀키를 쓰므로, 따로 적지 않았으면 그 값을 그대로 쓴다
+    relayUrl: (getConfig('MAIL_RELAY_URL') || process.env.DATA_STORE_URL || '').trim().replace(/\/+$/, ''),
+    relaySecret: getConfig('MAIL_RELAY_SECRET') || String(process.env.DATA_STORE_SECRET || '').trim(),
   };
 }
 
