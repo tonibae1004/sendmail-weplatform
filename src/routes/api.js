@@ -606,7 +606,7 @@ router.delete('/inquiries/:id', (req, res) => { db.prepare('DELETE FROM inquirie
 // ---------- 관리: API / 연동 설정 ----------
 const SETTING_FIELDS = [
   // 발송 경로
-  { key: 'MAIL_PROVIDER', group: 'provider', label: '발송 경로 (api = Brevo+Resend · gmail = Gmail SMTP 비상용 · hiworks = 보류)', secret: false, def: 'api' },
+  { key: 'MAIL_PROVIDER', group: 'provider', label: '발송 경로 (api = Brevo+Resend · gmail = Gmail SMTP 중계 · hiworks = 보류)', secret: false, def: 'api' },
   // 주 발송: Brevo · Resend (HTTPS API)
   { key: 'BREVO_API_KEY', group: 'api', label: 'Brevo API 키 (xkeysib-…)', secret: true },
   { key: 'BREVO_DAILY_LIMIT', group: 'api', label: 'Brevo 하루 발송 한도 (무료 300)', secret: false, def: '300' },

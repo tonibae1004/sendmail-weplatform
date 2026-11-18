@@ -266,7 +266,7 @@ window.WP_EXT = function (WP) {
       const ul = (items) => `<div class="note" style="margin-top:12px"><ul style="margin:0 0 0 18px;padding:0;line-height:1.8">${items.map(i => `<li>${i}</li>`).join('')}</ul></div>`;
       const sm = d.smtp, q = sm.quota || {}, ib = d.inbox || {};
       const isApi = sm.provider === 'api';
-      const provName = { api: 'Brevo + Resend API', gmail: 'Gmail SMTP (비상용)', hiworks: '하이웍스 SMTP (보류)' }[sm.provider] || sm.provider;
+      const provName = { api: 'Brevo + Resend API', gmail: 'Gmail SMTP (중계)', hiworks: '하이웍스 SMTP (보류)' }[sm.provider] || sm.provider;
       const prov = (name, p) => p ? (p.configured ? `${name} <b>${fmt(p.used)}/${fmt(p.limit)}</b>${p.blocked ? ' <span class="tag warn" title="' + esc(p.blocked) + '">잠시 사용 안 함</span>' : ''}` : `${name} <span class="tag bad">미설정</span>`) : name;
       const gmailUser = ib.user || field('GMAIL_USER').value || '';
 
@@ -291,7 +291,7 @@ window.WP_EXT = function (WP) {
               'HTTPS API로 직접 보내므로 중계 서버 없이 빠르게 발송됩니다. <b>Brevo(하루 300통)</b>를 먼저 쓰고 다 차면 <b>Resend(하루 100통)</b>로 넘어가며, 둘 다 차면 남은 건은 <b>다음 날 ' + esc(String(q.startHour == null ? 9 : q.startHour)) + '시</b>에 자동 발송됩니다. 요금제를 올리면 한도 칸의 숫자만 바꾸면 됩니다.',
               '두 서비스 모두 <b>weplatform.kr 도메인 인증</b>(SPF · DKIM · DMARC 레코드를 카페24 DNS에 추가)이 끝나야 contact@weplatform.kr 이름으로 나갑니다. 연결 테스트가 발신자 · 도메인 인증 상태도 함께 알려 줍니다.',
               'API 키 만드는 곳: Brevo › SMTP &amp; API › API Keys, Resend › API Keys. 키는 이 화면이나 Render 환경변수에만 넣습니다.',
-              '발송 경로 칸: <b>api</b>(기본) · <b>gmail</b>(Brevo · Resend가 모두 막혔을 때 비상용 — 아래 Gmail 계정과 중계 서버 필요) · hiworks(보류).',
+              '발송 경로 칸: <b>api</b>(기본) · <b>gmail</b>(Gmail SMTP — 아래 Gmail 계정과 중계 서버 필요. Brevo가 비동의 발송을 거절해 2026-11-18부터 이 경로를 사용) · hiworks(보류).',
             ]))}
 
           ${card('2. 발송 정보 · 메일 하단 문구', `자료 다운로드 링크 · 수신거부 링크는 <b>${esc(sm.publicUrl || '')}</b> 주소로 만들어집니다`, by('mail'), '',
@@ -301,12 +301,12 @@ window.WP_EXT = function (WP) {
               '첨부 대신 다운로드 링크를 보내므로 메일이 가볍고 스팸 판정이 줄어들며, 수신자가 링크를 열면 발송내역에 "열람"으로 표시됩니다.',
             ]))}
 
-          ${card('3. 수신 — Gmail (받은편지함 IMAP · 비상용 보조 발송)', `계정 <b>${esc(gmailUser || '미설정')}</b> · ${ib.configured ? `imap.gmail.com:993 · ${ib.pollMinutes > 0 ? ib.pollMinutes + '분마다 자동 확인' : '수동 확인만'} · 마지막 확인 ${esc(ib.lastCheck || '없음')}` : '<b>수신 설정 안 됨</b>'}`, by('gmail', 'inbox'),
+          ${card('3. 수신 — Gmail (받은편지함 IMAP · SMTP 발송)', `계정 <b>${esc(gmailUser || '미설정')}</b> · ${ib.configured ? `imap.gmail.com:993 · ${ib.pollMinutes > 0 ? ib.pollMinutes + '분마다 자동 확인' : '수동 확인만'} · 마지막 확인 ${esc(ib.lastCheck || '없음')}` : '<b>수신 설정 안 됨</b>'}`, by('gmail', 'inbox'),
             testBtn('testInbox', '수신 연결 테스트') + testBtn('testGmailSend', 'Gmail 발송 테스트'),
             ul([
               '발송은 Brevo · Resend가 맡고, Gmail은 <b>회신 · 반송 · 문의 메일을 읽는 용도</b>입니다. 하이웍스 contact@weplatform.kr 로 온 메일을 이 Gmail(weplatform0@gmail.com)로 자동 전달해 두세요.',
               '비밀번호 칸에는 Google 계정 비밀번호가 아니라 <b>16자리 앱 비밀번호</b>를 넣습니다 (2단계 인증이 켜진 계정에서 발급).',
-              'Gmail 발송은 발송 경로를 gmail로 바꿨을 때만 쓰는 비상용입니다. Render 무료 플랜은 SMTP 포트가 막혀 있어 아래 SMTP 중계 서버를 함께 설정해야 합니다.',
+              'Gmail 발송은 발송 경로가 gmail일 때 쓰입니다 (무료 Gmail 하루 약 500통). Render 무료 플랜은 SMTP 포트가 막혀 있어 아래 SMTP 중계 서버를 함께 설정해야 합니다.',
             ]))}
 
           ${card('4. 웹훅 — 반송 · 스팸 신고 · 수신거부 자동 반영', d.webhooks ? '아래 주소를 Brevo · Resend 웹훅 설정에 등록하면 반송 · 스팸 신고 · 수신거부가 발송내역과 영업정지 리스트에 자동 반영됩니다' : '웹훅 토큰을 먼저 만들어야 등록할 주소가 생깁니다', by('webhook'), testBtn('hookToken', d.webhooks ? '토큰 새로 만들기' : '웹훅 토큰 만들기'),
