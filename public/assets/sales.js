@@ -51,7 +51,8 @@ window.WP_EXT = function (WP) {
         ${q ? `<section class="card" style="margin-bottom:16px">
           <div class="card-head"><div><div class="seyebrow">오늘 발송 한도 · ${esc(q.day)}</div><h2>${fmt(q.used)} / ${fmt(q.limit)}건 사용 · 남은 <span style="color:var(--ok)">${fmt(q.remaining)}</span>건</h2></div>
             <div class="inline">${q.dryRun ? tag('모의 발송 모드', 'warn') : ''}${q.scheduled ? `<span class="small">예약 대기 <b>${fmt(q.scheduled)}</b>건${q.nextScheduledAt ? ' · ' + esc(q.nextScheduledAt) : ''}</span>` : ''}<a class="btn btn-sm" href="#/manage/api">API 관리</a></div></div>
-          <div class="grid grid-2">${[['Brevo (주 발송)', q.brevo], ['Resend (보조)', q.resend]].map(([name, p]) => `<div><div class="qbar-line"><span>${name}${p.configured ? '' : ' <span class="tag bad">미설정</span>'}</span><span>${fmt(p.used)} / ${fmt(p.limit)}건</span></div><div class="qbar"><i style="width:${p.limit ? Math.min(100, Math.round(p.used / p.limit * 100)) : 0}%"></i></div></div>`).join('')}</div>
+          <div class="grid grid-2">${[['Brevo (주 발송)', q.brevo], ['Resend (보조)', q.resend]].map(([name, p]) => `<div><div class="qbar-line"><span>${name}${p.configured ? '' : ' <span class="tag bad">미설정</span>'}${p.blocked ? ' <span class="tag warn">잠시 사용 안 함</span>' : ''}</span><span>${fmt(p.used)} / ${fmt(p.limit)}건</span></div><div class="qbar"><i style="width:${p.limit ? Math.min(100, Math.round(p.used / p.limit * 100)) : 0}%"></i></div></div>`).join('')}</div>
+          ${[['Brevo', q.brevo], ['Resend', q.resend]].filter(([, p]) => p.blocked).map(([name, p]) => `<div class="note warn" style="margin-top:10px"><b>${name}</b>가 발송을 거절해 다른 발송사로 보내고 있습니다 (30분 뒤 다시 시도). ${esc(p.blocked)}</div>`).join('')}
           <div class="small muted mt">Brevo 한도를 먼저 쓰고 다 차면 Resend로 넘어갑니다. 둘 다 소진되면 남은 건은 다음 날 ${q.startHour}시에 자동 발송됩니다.</div>
         </section>` : ''}
         <div class="sdash-row">
@@ -266,7 +267,7 @@ window.WP_EXT = function (WP) {
       const sm = d.smtp, q = sm.quota || {}, ib = d.inbox || {};
       const isApi = sm.provider === 'api';
       const provName = { api: 'Brevo + Resend API', gmail: 'Gmail SMTP (비상용)', hiworks: '하이웍스 SMTP (보류)' }[sm.provider] || sm.provider;
-      const prov = (name, p) => p ? (p.configured ? `${name} <b>${fmt(p.used)}/${fmt(p.limit)}</b>` : `${name} <span class="tag bad">미설정</span>`) : name;
+      const prov = (name, p) => p ? (p.configured ? `${name} <b>${fmt(p.used)}/${fmt(p.limit)}</b>${p.blocked ? ' <span class="tag warn" title="' + esc(p.blocked) + '">잠시 사용 안 함</span>' : ''}` : `${name} <span class="tag bad">미설정</span>`) : name;
       const gmailUser = ib.user || field('GMAIL_USER').value || '';
 
       container.innerHTML = `

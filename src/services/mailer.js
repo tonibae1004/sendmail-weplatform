@@ -288,14 +288,29 @@ async function runApiCampaign(cid, camp, doc) {
         results = provider === 'brevo' ? await P.brevoSendBatch(from, messages) : await P.resendSendBatch(from, messages);
       } catch (e) {
         const kind = e.kind || 'request';
+        // 남은 건을 Resend로 넘긴다 (Resend의 오늘 남은 한도를 넘는 건은 다음 발송 시각으로 예약)
+        const handOver = (why) => {
+          const rest = [...chunk, ...list]; list = [];
+          const room = Math.max(0, q.resend.remaining - plan.resend.length);
+          plan.resend.push(...rest.slice(0, room));
+          if (rest.length > room) scheduleSends(rest.slice(room), P.nextScheduleTime());
+          console.warn(`[mailer] Brevo ${why} → ${Math.min(room, rest.length)}건 Resend로 넘김${rest.length > room ? `, ${rest.length - room}건 예약` : ''}`);
+        };
         if (kind === 'quota') {
           // 이 발송사의 오늘 한도가 끝났다: 나머지는 다른 발송사(가능하면)나 예약으로 넘긴다
+          if (provider === 'brevo' && q.resend.configured) { handOver('한도 초과'); continue; }
           const rest = [...chunk, ...list]; list = [];
-          if (provider === 'brevo' && q.resend.configured) plan.resend.push(...rest); else scheduleSends(rest, P.nextScheduleTime());
-          console.warn(`[mailer] ${P.label(provider)} 한도 초과 → ${rest.length}건 ${provider === 'brevo' && q.resend.configured ? 'Resend로 넘김' : '예약'}`);
+          scheduleSends(rest, P.nextScheduleTime());
+          console.warn(`[mailer] ${P.label(provider)} 한도 초과 → ${rest.length}건 예약`);
           continue;
         }
-        if (kind === 'auth' || kind === 'domain' || kind === 'network') {
+        if ((kind === 'activation' || kind === 'auth' || kind === 'domain') && provider === 'brevo' && q.resend.configured) {
+          // Brevo 계정 문제(미활성화·키 거부·도메인 거부): 잠시 Brevo를 비워 두고 이번 캠페인은 Resend로 보낸다
+          P.markUnavailable('brevo', e);
+          handOver(kind === 'activation' ? '계정 미활성화' : kind === 'auth' ? 'API 키 거부' : '보낸 사람 거부');
+          continue;
+        }
+        if (kind === 'auth' || kind === 'domain' || kind === 'network' || kind === 'activation') {
           // 모든 수신자에게 같은 이유로 실패한다: 캠페인을 멈추고 이 묶음은 대기 상태로 남긴다
           fatal = e.message; list = [];
           continue;
@@ -574,7 +589,17 @@ async function sendTestMail({ to, subject, body, document, senderName, adMark, v
     if (!q[pick].configured) throw new Error(`${P.label(pick)} API 키가 설정되지 않았습니다.`);
     const from = { name: camp.sender_name, email: mc.from, replyTo: mc.replyTo };
     const msg = { ...c, to, toName: '테스트', ref: 'wp-test' };
-    const r = pick === 'brevo' ? await P.brevoSendBatch(from, [msg]) : await P.resendSendBatch(from, [msg]);
+    let r;
+    try { r = pick === 'brevo' ? await P.brevoSendBatch(from, [msg]) : await P.resendSendBatch(from, [msg]); }
+    catch (e) {
+      // 발송사를 지정하지 않은 테스트: Brevo가 계정 문제로 거절하면 실제 발송과 같은 규칙으로 Resend로 넘긴다
+      if (!via && pick === 'brevo' && ['activation', 'auth', 'domain'].includes(e.kind) && q.resend.configured && q.resend.remaining > 0) {
+        P.markUnavailable('brevo', e);
+        r = await P.resendSendBatch(from, [msg]);
+        return { provider: 'resend', id: r[0] && r[0].id, fallback: e.message };
+      }
+      throw e;
+    }
     return { provider: pick, id: r[0] && r[0].id };
   }
   const t = getTransporter();

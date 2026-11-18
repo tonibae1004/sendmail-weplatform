@@ -35,13 +35,30 @@ function usageToday() {
   return out;
 }
 
+// 발송사가 계정 문제(미활성화·키 거부·도메인 거부)로 거절하면 잠시 그 발송사를 비워 두고 다른 발송사로 보낸다.
+// (30분 뒤 한 번 다시 시도하고, 여전히 거절되면 다시 비워 둔다)
+const HOLD_MS = 30 * 60 * 1000;
+const hold = { brevo: null, resend: null };
+function markUnavailable(provider, e) {
+  hold[provider] = { kind: e.kind || 'request', reason: String(e.message || e).slice(0, 300), at: new Date().toISOString(), until: Date.now() + HOLD_MS };
+  console.warn(`[providers] ${label(provider)} 잠시 사용 중지 (${hold[provider].kind}): ${hold[provider].reason}`);
+}
+function unavailable(provider) {
+  const h = hold[provider];
+  if (!h) return null;
+  if (Date.now() > h.until) { hold[provider] = null; return null; }
+  return h;
+}
+function clearUnavailable(provider) { hold[provider] = null; }
+
 function quotaStatus() {
   const c = providerConfig();
   const used = usageToday();
   const one = (name) => {
     const configured = !!c[name].key || c.dryRun;
     const limit = c[name].limit;
-    return { configured, limit, used: used[name], remaining: configured ? Math.max(0, limit - used[name]) : 0 };
+    const h = unavailable(name);
+    return { configured, limit, used: used[name], remaining: configured && !h ? Math.max(0, limit - used[name]) : 0, blocked: h ? h.reason : '', blockedKind: h ? h.kind : '', blockedAt: h ? h.at : null };
   };
   const brevo = one('brevo'), resend = one('resend');
   const scheduled = db.prepare("SELECT COUNT(*) AS n, MIN(scheduled_at) AS next FROM sends WHERE status = 'scheduled'").get();
@@ -97,13 +114,16 @@ function classify(provider, status, data) {
   const msg = String((data && (data.message || data.error || data.raw)) || '').slice(0, 300);
   const lower = (code + ' ' + msg).toLowerCase();
   let kind = 'request';
-  if (status === 401 || status === 403 && /api.?key|unauthori|invalid key|forbidden/.test(lower) || /unauthorized|invalid_api_key|api key/.test(lower)) kind = 'auth';
+  // Brevo 신규 계정: 트랜잭션 메일(SMTP) 발송이 활성화될 때까지 403 "Your SMTP account is not yet activated"
+  if (/not (yet )?activated|under validation|account_under_validation|account is not active/.test(lower)) kind = 'activation';
+  else if (status === 401 || status === 403 && /api.?key|unauthori|invalid key|forbidden/.test(lower) || /unauthorized|invalid_api_key|api key/.test(lower)) kind = 'auth';
   else if (/daily|quota|credit|limit_reached|not_enough|exceeded.*(day|daily|month)|plan/.test(lower) && !/rate/.test(lower)) kind = 'quota';
   else if (status === 402) kind = 'quota';
   else if (status === 429 || /rate.?limit|too many/.test(lower)) kind = 'rate';
   else if (/domain|sender|not verified|unverified|validation_error.*from|from.*address/.test(lower)) kind = 'domain';
   else if (status >= 500) kind = 'server';
   const human = {
+    activation: `${label(provider)} 발송 계정이 아직 활성화되지 않았습니다 (HTTP ${status}). ${label(provider)}에 로그인해 계정 활성화(트랜잭션 메일 사용 승인)를 요청해 주세요. 활성화 전까지 발송은 자동으로 다른 발송사로 넘깁니다.`,
     auth: `${label(provider)} API 키가 거부되었습니다 (HTTP ${status}). 관리 › API 관리에서 키를 다시 확인해 주세요.`,
     quota: `${label(provider)} 오늘 발송 한도를 모두 사용했습니다 (HTTP ${status}). 남은 건은 다음 발송 시각으로 예약됩니다.`,
     rate: `${label(provider)} 요청이 너무 잦아 잠시 거절되었습니다 (HTTP ${status}).`,
@@ -157,6 +177,7 @@ async function brevoSendBatch(from, messages) {
     headers: { 'X-Mailin-Tag': first.tag || 'weplatform' },
   };
   const data = await callJson('brevo', `${BREVO_URL}/smtp/email`, { method: 'POST', headers: { 'api-key': brevo.key }, body });
+  clearUnavailable('brevo');
   const ids = Array.isArray(data.messageIds) ? data.messageIds : (data.messageId ? [data.messageId] : []);
   return messages.map((m, i) => ({ ok: true, id: ids[i] || ids[0] || '' }));
 }
@@ -192,6 +213,7 @@ async function resendSendBatch(from, messages) {
   for (let attempt = 1; ; attempt++) {
     try {
       const data = await callJson('resend', `${RESEND_URL}/emails/batch`, { method: 'POST', headers: { Authorization: `Bearer ${resend.key}` }, body });
+      clearUnavailable('resend');
       const ids = (data.data || []).map((x) => x.id);
       return messages.map((m, i) => ({ ok: true, id: ids[i] || '' }));
     } catch (e) {
@@ -204,5 +226,6 @@ async function resendSendBatch(from, messages) {
 module.exports = {
   providerConfig, quotaStatus, usageToday, nextScheduleTime, todayKst,
   brevoVerify, brevoSendBatch, resendVerify, resendSendBatch,
+  markUnavailable, unavailable, clearUnavailable,
   ProviderError, label, BREVO_CHUNK, RESEND_CHUNK, sleep,
 };

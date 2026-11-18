@@ -536,7 +536,7 @@
       const to = $('#mTestTo', container).value.trim(); if (!to) return toast('테스트 수신 주소를 입력해 주세요.', 'bad');
       const p = payload();
       $('#mTest', container).disabled = true;
-      try { const r = await api('/mail/test', { method: 'POST', body: { to, subject: p.subject, body: p.body, documentId: p.documentId, senderName: p.senderName, adMark: p.adMark } }); toast(`테스트 메일을 보냈습니다.${r.provider ? ' (' + providerName(r.provider) + ')' : ''}`, 'ok'); } catch (e) { toast(e.message, 'bad'); }
+      try { const r = await api('/mail/test', { method: 'POST', body: { to, subject: p.subject, body: p.body, documentId: p.documentId, senderName: p.senderName, adMark: p.adMark } }); toast(`테스트 메일을 보냈습니다.${r.provider ? ' (' + providerName(r.provider) + ')' : ''}${r.fallback ? ' — Brevo가 거절해 Resend로 보냈습니다: ' + r.fallback : ''}`, r.fallback ? 'warn' : 'ok'); } catch (e) { toast(e.message, 'bad'); }
       $('#mTest', container).disabled = false;
     };
     $('#mSend', container).onclick = async () => {

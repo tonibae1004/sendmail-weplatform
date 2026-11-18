@@ -173,8 +173,13 @@ async function saveSnapshot() {
   const tmp = path.join(DATA_DIR, 'snapshot.tmp');
   try { fs.unlinkSync(tmp); } catch { /* 없으면 넘어간다 */ }
   dbRef.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);     // 쓰는 중에도 일관된 사본을 만든다
-  const gz = zlib.gzipSync(fs.readFileSync(tmp));
+  const raw = await fs.promises.readFile(tmp);
   try { fs.unlinkSync(tmp); } catch { /* noop */ }
+  // 압축은 별도 스레드에서: DB가 커져도 요청 처리(헬스 체크 포함)가 막히지 않게 한다
+  const gz = await new Promise((resolve, reject) => zlib.gzip(raw, (e, out) => (e ? reject(e) : resolve(out))));
+  const rssMb = Math.round(process.memoryUsage().rss / 1048576);
+  state.rssMb = rssMb;
+  if (rssMb > 350) console.warn(`[persist] 메모리 사용량 ${rssMb}MB (Render 무료 플랜 한도 512MB)`);
 
   // 재배포 중에는 이전 서버와 새 서버가 잠깐 함께 떠 있다. 더 나중에 시작한 서버가 이미 저장했다면
   // 이 서버(이전 서버)는 저장을 멈춰 새 서버의 데이터를 덮어쓰지 않는다.
@@ -293,6 +298,7 @@ function status() {
     lastSavedAt: state.lastSavedAt,
     lastSize: state.lastSize,
     files: state.files,
+    rssMb: state.rssMb || Math.round(process.memoryUsage().rss / 1048576),
     pending: state.pending,
     error: state.error,
     name: cfg().key,

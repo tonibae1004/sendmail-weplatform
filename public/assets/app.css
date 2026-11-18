@@ -156,6 +156,7 @@ td .ellipsis { max-width: 280px; overflow: hidden; text-overflow: ellipsis; whit
 .toast { background: var(--ink); color: #fff; padding: 11px 16px; border-radius: 10px; box-shadow: var(--shadow); font-size: 13px; animation: pop .2s ease; max-width: 360px; }
 .toast.bad { background: var(--bad); }
 .toast.ok { background: #1B7F4B; }
+.toast.warn { background: #9A6A0C; }
 @keyframes pop { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
 .error-text { color: var(--bad); font-size: 13px; margin: 6px 0 10px; }
 .note { background: var(--accent-soft); border-left: 3px solid var(--accent); padding: 10px 14px; border-radius: 6px; font-size: 13px; color: var(--ink-2); margin-bottom: 14px; line-height: 1.6; }

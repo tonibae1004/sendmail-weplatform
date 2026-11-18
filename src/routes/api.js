@@ -764,6 +764,8 @@ router.post('/restore', memUpload.single('file'), (req, res) => {
   const data = JSON.parse(req.file.buffer.toString('utf8'));
   const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates', 'inbox'];
   let restored = 0;
+  // 복원 중에는 외래키 연쇄 삭제를 끈다: 같은 id의 캠페인을 덮어쓸 때(INSERT OR REPLACE) 그 캠페인의 발송내역이 지워지지 않게 한다
+  db.exec('PRAGMA foreign_keys = OFF');
   db.prepare('BEGIN').run();
   try {
     for (const t of tables) {
@@ -778,6 +780,7 @@ router.post('/restore', memUpload.single('file'), (req, res) => {
     }
     db.prepare('COMMIT').run();
   } catch (e) { db.prepare('ROLLBACK').run(); return res.status(400).json({ error: '복원 실패: ' + e.message }); }
+  finally { db.exec('PRAGMA foreign_keys = ON'); }
   res.json({ restored });
 });
 
