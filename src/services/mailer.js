@@ -415,24 +415,24 @@ const mimeBuilder = nodemailer.createTransport({ streamTransport: true, buffer: 
 
 function relaySender(SMTP) {
   const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
-  async function call(pathname, extraHeaders, body) {
+  async function call(pathname, extraHeaders, body, timeoutMs = 180000) {
     let lastErr;
     const t0 = Date.now();
     const note = (attempt, ok, data, err) => { lastRelayCall = { at: new Date().toISOString(), route: pathname, attempts: attempt, ms: Date.now() - t0, ok, timing: (data && data.timing) || null, error: err ? String(err.message || err).slice(0, 160) : '' }; };
     for (let attempt = 1; attempt <= RELAY_CONNECT_RETRIES; attempt++) {
-      try { const data = await callOnce(pathname, extraHeaders, body); note(attempt, true, data); return data; }
+      try { const data = await callOnce(pathname, extraHeaders, body, timeoutMs); note(attempt, true, data); return data; }
       catch (e) { lastErr = e; if (e.relay !== 'connect') { note(attempt, false, null, e); throw e; } await new Promise((r) => setTimeout(r, 300)); }
     }
     note(RELAY_CONNECT_RETRIES, false, null, lastErr);
     throw lastErr;
   }
-  async function callOnce(pathname, extraHeaders, body) {
+  async function callOnce(pathname, extraHeaders, body, timeoutMs = 180000) {
     let res;
     try {
       res = await fetch(SMTP.relayUrl + pathname, {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + SMTP.relaySecret, 'X-Smtp-Host': SMTP.host, 'X-Smtp-Port': String(SMTP.port), 'X-Smtp-User': b64(SMTP.user), 'X-Smtp-Pass': b64(SMTP.pass), ...extraHeaders },
-        body, signal: AbortSignal.timeout(180000),
+        body, signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (e) {
       const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e.cause && e.cause.message) || e.message)); err.relay = 'unreachable'; throw err;
@@ -453,10 +453,10 @@ function relaySender(SMTP) {
       if (!raw.endsWith('\r\n')) raw += '\r\n';
       return call('/send', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': info.envelope.from, 'X-Rcpt-To': info.envelope.to.join(',') }, Buffer.from(raw, 'latin1'));
     },
-    async sendBatch(from, messages, shared = null) {
+    async sendBatch(from, messages, shared = null, timeoutMs) {
       const meta = Buffer.from(JSON.stringify({ messages }), 'utf8');
       const head = Buffer.alloc(4); head.writeUInt32BE(meta.length);
-      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, Buffer.concat(shared ? [head, meta, shared] : [head, meta]));
+      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, Buffer.concat(shared ? [head, meta, shared] : [head, meta]), timeoutMs);
     },
     close() {},
   };
@@ -525,7 +525,10 @@ async function runSmtpCampaign(cid, camp, doc) {
     // 중계 서버: 한 번의 접속·로그인으로 여러 통
     const pending = queue.slice();
     const attempts = new Map();
-    const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / SMTP.concurrency)));
+    // 묶음 크기: 첨부가 있으면 메일 하나에 수십 초가 걸리므로(10MB ≈ 1분) 중계 요청 하나가 시간 제한 안에 끝나게 작게 잡는다
+    const perMailMs = 1500 + (attachment ? attachment.size / 1048576 * 6500 : 0);
+    const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / SMTP.concurrency), Math.floor(150000 / perMailMs)));
+    const batchTimeoutMs = Math.max(180000, 60000 + chunkSize * perMailMs * 2);
     let cooldownUntil = 0, stalls = 0;
     async function worker() {
       while (!aborted) {
@@ -544,7 +547,7 @@ async function runSmtpCampaign(cid, camp, doc) {
         }
         tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
         let res;
-        try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null); }
+        try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null, batchTimeoutMs); }
         catch (e) {
           const reason = explainSmtpError(e);
           if (isFatal(e, reason)) { stop(reason); return; }
