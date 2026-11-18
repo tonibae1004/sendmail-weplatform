@@ -68,7 +68,62 @@ function smtpConfig() {
     // 중계 Worker는 데이터 보관소(DATA_STORE_*)와 같은 Worker·같은 비밀키를 쓰므로, 따로 적지 않았으면 그 값을 그대로 쓴다
     relayUrl: (getConfig('MAIL_RELAY_URL') || process.env.DATA_STORE_URL || '').trim().replace(/\/+$/, ''),
     relaySecret: getConfig('MAIL_RELAY_SECRET') || String(process.env.DATA_STORE_SECRET || '').trim(),
+    // ---- Gmail 스팸 방지 발송(기본 켜짐): 한 번에 한 통씩, 통마다 30~60초 간격, 하루 발송 상한 ----
+    // 개인 Gmail로 같은 메일을 빠르게 몰아 보내면 받는 쪽 Gmail이 스팸으로 분류하므로 사람이 보내는 속도에 가깝게 늦춘다.
+    // 끄려면 GMAIL_SAFE_MODE=false (권장하지 않음). 한도를 넘은 건은 다음 날 MAIL_SCHEDULE_HOUR시로 예약된다.
+    paced: provider === 'gmail' && String(getConfig('GMAIL_SAFE_MODE') || 'true').trim().toLowerCase() !== 'false',
+    ...pacedNumbers(),
   };
+}
+function pacedNumbers() {
+  const numCfg = (key, def, min, max) => { const raw = String(getConfig(key)).trim(); const v = Number(raw); return Math.min(max, Math.max(min, raw !== '' && Number.isFinite(v) ? v : def)); };
+  const minDelaySec = numCfg('GMAIL_MIN_DELAY_SEC', 30, 0, 3600);
+  return {
+    minDelaySec,
+    maxDelaySec: Math.max(minDelaySec, numCfg('GMAIL_MAX_DELAY_SEC', 60, 0, 3600)),
+    dailyLimit: Math.floor(numCfg('GMAIL_DAILY_LIMIT', 200, 1, 2000)),      // 일반 Gmail 계정 상한은 하루 약 500통
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Gmail 스팸 방지 발송 도우미
+// ---------------------------------------------------------------------------
+// 오늘(서버 시간 = 한국 시간) Gmail로 보낸 통수
+const gmailSentToday = () => db.prepare("SELECT COUNT(*) AS n FROM sends WHERE status = 'sent' AND provider = 'gmail' AND sent_at >= date('now','localtime')").get().n;
+// 여러 캠페인이 동시에 돌아도 전체로 한 번에 한 통만, 정해진 간격으로 나가게 한 줄로 세운다
+let pacedLock = Promise.resolve();
+let nextPacedAt = 0;
+function pacedSlot(fn) {
+  const run = pacedLock.then(async () => {
+    const wait = nextPacedAt - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    return fn();
+  });
+  pacedLock = run.catch(() => {});
+  return run;
+}
+const randomDelayMs = (SMTP) => Math.round((SMTP.minDelaySec + Math.random() * (SMTP.maxDelaySec - SMTP.minDelaySec)) * 1000);
+// Render 무료 플랜은 15분 동안 접속이 없으면 서버를 재운다. 천천히 보내는 동안에는 9분마다 자기 주소를 불러 깨어 있게 한다.
+let keepAliveTimer = null, keepAliveUsers = 0;
+function startKeepAlive() {
+  keepAliveUsers++;
+  const base = String(process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+  if (keepAliveTimer || !base) return;
+  keepAliveTimer = setInterval(() => { fetch(base + '/healthz', { signal: AbortSignal.timeout(20000) }).catch(() => {}); }, 9 * 60 * 1000);
+}
+function stopKeepAlive() {
+  keepAliveUsers = Math.max(0, keepAliveUsers - 1);
+  if (!keepAliveUsers && keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
+}
+// 메일 앱의 "수신거부" 버튼용 헤더: 한 번 누르면 바로 처리(https, POST /u/:token) · 회신 주소로 unsubscribe 메일
+function unsubHeaders(unsubUrl, address) {
+  const parts = [];
+  if (/^https:\/\//.test(unsubUrl)) parts.push(`<${unsubUrl}>`);
+  if (address) parts.push(`<mailto:${address}?subject=unsubscribe>`);
+  if (!parts.length) return {};
+  const h = { 'List-Unsubscribe': parts.join(', ') };
+  if (/^https:\/\//.test(unsubUrl)) h['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click';
+  return h;
 }
 
 // 화면·상태 표시용
@@ -87,6 +142,7 @@ function mailStatus() {
     user: api ? mc.from : smtp.user, host: api ? 'api.brevo.com / api.resend.com' : smtp.host, port: api ? 443 : smtp.port,
     mode: api ? 'api' : (smtp.relayUrl ? 'relay' : 'direct'), relayUrl: smtp.relayUrl,
     concurrency: smtp.concurrency, interval: smtp.interval,
+    paced: smtp.paced, minDelaySec: smtp.minDelaySec, maxDelaySec: smtp.maxDelaySec, dailyLimit: smtp.dailyLimit,
   };
 }
 const smtpStatus = mailStatus;
@@ -399,6 +455,11 @@ function startScheduler() {
         db.prepare("UPDATE sends SET status = 'queued', scheduled_at = NULL WHERE campaign_id = ? AND status = 'scheduled' AND scheduled_at <= datetime('now','localtime')").run(cid);
         runCampaign(cid);
       }
+      // Gmail 천천히 보내기 중 서버가 재시작·절전되어 끊긴 캠페인: 남은 대기 건부터 이어서 보낸다
+      if (mailProvider() === 'gmail' && smtpConfig().paced) {
+        const cut = db.prepare("SELECT id FROM campaigns WHERE status = 'sending' AND EXISTS (SELECT 1 FROM sends WHERE sends.campaign_id = campaigns.id AND sends.status = 'queued')").all();
+        for (const c of cut) if (!running.has(c.id)) runCampaign(c.id);
+      }
     } catch (e) { console.error('[mailer] 예약 발송 확인 오류:', e.message); }
     const t = setTimeout(tick, 60 * 1000); if (t.unref) t.unref();
   };
@@ -507,8 +568,10 @@ async function runSmtpCampaign(cid, camp, doc) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const buildMail = (s, placeholder) => {
     const c = buildContent(camp, s, doc, mc);
-    const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(mc.from).split('@')[1] || 'weplatform.kr'}>`;
-    return withAttachment({ messageId, from: `"${fromName}" <${SMTP.from}>`, to: s.email, replyTo, subject: c.subject, html: c.html, text: c.text }, c.attachment, placeholder);
+    // Message-ID 도메인은 실제 보낸 사람(Gmail 계정) 도메인과 맞춘다 — 보낸 사람과 다른 도메인이면 스팸 점수가 오른다
+    const messageId = `<wp.${s.id}.${crypto.randomBytes(6).toString('hex')}@${String(SMTP.from || mc.from).split('@')[1] || 'weplatform.kr'}>`;
+    const headers = unsubHeaders(unsubLink(s.id || 0, s.email), replyTo || SMTP.from);
+    return withAttachment({ messageId, from: `"${fromName}" <${SMTP.from}>`, to: s.email, replyTo, subject: c.subject, html: c.html, text: c.text, headers }, c.attachment, placeholder);
   };
   // 중계 묶음 발송의 공통 첨부: 파일을 한 번만 base64로 만들어 묶음마다 한 번씩만 전송한다.
   // 각 메일은 자리표시 바이트로 MIME을 만든 뒤 그 자리에서 둘로 쪼개고(pre/post), Worker가 사이에 공통 첨부를 끼워 보낸다.
@@ -521,7 +584,74 @@ async function runSmtpCampaign(cid, camp, doc) {
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
   const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
 
-  if (SMTP.relayUrl && typeof t.sendBatch === 'function') {
+  if (SMTP.paced) {
+    // ---- Gmail 스팸 방지 발송: 한 통씩, 30~60초 간격. 오늘 한도를 넘으면 남은 건은 다음 날로 예약 ----
+    const viaRelay = !!SMTP.relayUrl && typeof t.sendBatch === 'function';
+    const sendOne = async (s) => {
+      const mail = buildMail(s, viaRelay ? placeholder : null);
+      db.prepare('UPDATE sends SET message_id = ?, provider = ? WHERE id = ?').run(mail.messageId, 'gmail', s.id);
+      for (let attempt = 1; ; attempt++) {
+        try {
+          if (viaRelay) {
+            const info = await mimeBuilder.sendMail(mail);
+            let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
+            if (!raw.endsWith('\r\n')) raw += '\r\n';
+            const at = placeholderB64 ? raw.indexOf(placeholderB64) : -1;
+            const msg = at >= 0 ? { to: mail.to, pre: raw.slice(0, at), post: raw.slice(at + placeholderB64.length), shared: true } : { to: mail.to, pre: raw, post: '', shared: false };
+            const res = await t.sendBatch(SMTP.from, [msg], msg.shared ? sharedAttachment : null);
+            const r = Array.isArray(res.results) ? res.results[0] : null;
+            if (r && r.ok) return;
+            const err = new Error(r ? (r.error || '발송 실패') : '중계 서버가 발송 결과를 돌려주지 않았습니다.');
+            err.relay = r ? (r.stage || 'http') : 'http';
+            err.responseCode = (r && r.code) || undefined;
+            err.temp = !!(r && r.temp);
+            err.ambiguous = !r || !!r.ambiguous;
+            throw err;
+          }
+          await t.sendMail(mail);
+          return;
+        } catch (e) {
+          const temp = e.temp || (!e.relay && isTemporary(e));
+          if (attempt >= 3 || !temp || e.ambiguous) throw e;
+          await sleep(30000 * attempt);            // 일시 거절(4xx)은 30초·60초 쉬고 다시
+        }
+      }
+    };
+    let limitHit = false;
+    startKeepAlive();
+    try {
+      for (const s of queue) {
+        const outcome = await pacedSlot(async () => {
+          if (aborted) return 'stop';
+          const cur = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(cid);
+          if (!cur) { aborted = true; return 'stop'; }                         // 발송 내역을 지운 경우
+          if (gmailSentToday() >= SMTP.dailyLimit) return 'limit';
+          const row = db.prepare('SELECT status FROM sends WHERE id = ?').get(s.id);
+          if (!row || row.status !== 'queued') return 'skip';                   // 그 사이 다른 곳에서 처리된 건
+          let result = 'ok';
+          try {
+            await sendOne(s);
+            db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id);
+            db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
+          } catch (e) {
+            const reason = explainSmtpError(e) + (e && e.ambiguous ? ' (전달 여부를 확인하지 못해 중복 발송을 막으려고 자동 재시도하지 않았습니다.)' : '');
+            db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
+            db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
+            if (isFatal(e, reason)) { stop(reason); result = 'stop'; }
+          }
+          nextPacedAt = Date.now() + randomDelayMs(SMTP);
+          return result;
+        });
+        if (outcome === 'limit') { limitHit = true; break; }
+        if (outcome === 'stop') break;
+      }
+    } finally { stopKeepAlive(); }
+    if (limitHit && !aborted) {
+      const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
+      scheduleSends(rest, P.nextScheduleTime());
+      console.warn(`[mailer] Gmail 하루 한도(${SMTP.dailyLimit}통) 도달 → ${rest.length}건 다음 날 예약`);
+    }
+  } else if (SMTP.relayUrl && typeof t.sendBatch === 'function') {
     // 중계 서버: 한 번의 접속·로그인으로 여러 통
     const pending = queue.slice();
     const attempts = new Map();
@@ -659,7 +789,7 @@ async function sendTestMail({ to, subject, body, document, senderName, adMark, v
   }
   const t = getTransporter();
   const SMTP = smtpConfig();
-  try { await t.sendMail(withAttachment({ from: `"${camp.sender_name}" <${SMTP.from}>`, to, replyTo: mc.replyTo || undefined, subject: c.subject, html: c.html, text: c.text }, c.attachment)); }
+  try { await t.sendMail(withAttachment({ from: `"${camp.sender_name}" <${SMTP.from}>`, to, replyTo: mc.replyTo || undefined, subject: c.subject, html: c.html, text: c.text, headers: unsubHeaders(unsubLink(0, to), mc.replyTo || SMTP.from) }, c.attachment)); }
   catch (e) { throw new Error(explainSmtpError(e)); }
   return { provider, attached: !!c.attachment };
 }
