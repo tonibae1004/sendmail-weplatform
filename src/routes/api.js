@@ -752,13 +752,20 @@ router.post('/storage/save', wrap(async (req, res) => {
 }));
 
 // ---------- 백업 / 복원 ----------
-router.get('/backup', (req, res) => {
+// 표를 하나씩 읽어 바로 내려보낸다. 표와 표 사이에 잠깐 양보해, 큰 백업(수만 행)을 만드는 동안에도
+// 다른 요청(Render 헬스 체크 포함, 5초 제한)이 막히지 않게 한다.
+router.get('/backup', wrap(async (req, res) => {
   const tables = ['companies', 'blocked', 'advertisers', 'documents', 'campaigns', 'sends', 'inquiries', 'collect_jobs', 'week_plan', 'mail_templates', 'inbox'];
-  const out = { exported_at: new Date().toISOString(), tables: {} };
-  for (const t of tables) out.tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="weplatform_backup_${new Date().toISOString().slice(0, 10)}.json"`);
-  res.json(out);
-});
+  res.write(`{"exported_at":${JSON.stringify(new Date().toISOString())},"tables":{`);
+  for (let i = 0; i < tables.length; i++) {
+    const rows = db.prepare(`SELECT * FROM ${tables[i]}`).all();
+    res.write(`${i ? ',' : ''}${JSON.stringify(tables[i])}:${JSON.stringify(rows)}`);
+    await new Promise((r) => setImmediate(r));
+  }
+  res.end('}}');
+}));
 router.post('/restore', memUpload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: '백업 파일을 첨부해 주세요.' });
   const data = JSON.parse(req.file.buffer.toString('utf8'));
