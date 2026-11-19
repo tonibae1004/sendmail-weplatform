@@ -191,11 +191,13 @@ function mailVars({ company, contact, industry, sender, docUrl, unsubUrl }) {
   };
 }
 const LINK_TOKEN = /\{\{?\s*자료링크\s*\}?\}/;
+// 양식에 들어 있는 첨부 안내 문장. 자료를 고르면 링크 안내로 바뀌고, 첨부 발송이면 그대로, 자료가 없으면 빠진다
+const ATTACH_NOTE = /자세한 내용은 첨부(?:한|된)? ?(회사소개서|자료|레퍼런스|파일)[^\n]*참고해 ?주세요\.?/;
 // 자료가 선택됐는데 본문에 {자료링크}가 없으면 첨부 안내 문장을 링크 안내로 바꾸거나, 끝에 링크 줄을 붙인다
 function ensureDocLink(body, docTitle) {
   let b = String(body || '');
   if (LINK_TOKEN.test(b)) return b;
-  const re = /자세한 내용은 첨부(?:한|된)? ?(회사소개서|자료|레퍼런스|파일)[^\n]*참고해 ?주세요\.?/;
+  const re = ATTACH_NOTE;
   if (re.test(b)) return b.replace(re, (m, what) => `아래 링크에서 ${what}를 확인해 주세요.\n{자료링크}`);
   return b.trimEnd() + `\n\n▶ ${docTitle || '회사소개서'} 보기: {자료링크}`;
 }
@@ -205,6 +207,7 @@ function stripDocLink(body) {
   const out = [];
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
+    if (ATTACH_NOTE.test(l) && l.replace(ATTACH_NOTE, '').trim() === '') continue;   // 자료가 없으면 '첨부한 회사소개서를 참고해 주세요' 한 줄도 뺀다
     if (LINK_TOKEN.test(l) && l.replace(LINK_TOKEN, '').replace(/[▶:\s]/g, '').replace(/보기|회사소개서|자료|레퍼런스/g, '') === '') {
       if (out.length && /아래 링크에서 .*확인해 ?주세요/.test(out[out.length - 1])) out.pop();
       continue;
