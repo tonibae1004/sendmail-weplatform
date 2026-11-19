@@ -229,6 +229,7 @@ window.WP_EXT = function (WP) {
       sel.value = t ? key : '';
       subject.value = t ? t.subject : manual.subject;
       body.value = t ? t.body : manual.body;
+      body.dispatchEvent(new Event('input'));              // 스팸 단어 안내 등 본문 변경에 걸린 처리도 같이 돈다
       $('#mTplSave', container).disabled = !t; $('#mTplReset', container).disabled = !t || !t.custom;
       $('#mTplInfo', container).textContent = t ? `적용 업종: ${t.industries.join(', ')}` : '양식을 고르거나 업종을 선택하면 해당 업종 본문이 채워집니다.';
     };
