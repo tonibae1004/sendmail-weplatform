@@ -393,7 +393,7 @@
   };
 
   const DEFAULT_BODY = {
-    reference: `안녕하세요, {{업체명}} 담당자님.\n\n디지털 마케팅 에이전시 위플랫폼입니다.\n콘텐츠 기획과 광고 운영을 한 팀에서 진행하며, {{업종}} 업종에서 실제 성과를 낸 레퍼런스를 아래 링크로 보내드립니다.\n\n현재 운영 중인 광고의 무료 진단을 제안드리니, 관심 있으시면 이 메일에 회신 부탁드립니다.\n\n아래 링크에서 레퍼런스를 확인해 주세요.\n{자료링크}\n\n감사합니다.\n위플랫폼 드림\ncontact@weplatform.kr`,
+    reference: `안녕하세요, {{업체명}} 담당자님.\n\n디지털 마케팅 에이전시 위플랫폼입니다.\n콘텐츠 기획과 광고 운영을 한 팀에서 진행하며, {{업종}} 업종에서 실제 성과를 낸 레퍼런스를 아래 링크로 보내드립니다.\n\n현재 운영 중인 광고의 광고 진단을 제안드리니, 관심 있으시면 이 메일에 회신 부탁드립니다.\n\n아래 링크에서 레퍼런스를 확인해 주세요.\n{자료링크}\n\n감사합니다.\n위플랫폼 드림\ncontact@weplatform.kr`,
     newsletter: `안녕하세요, {{업체명}} 담당자님.\n\n위플랫폼이 준비한 {{업종}} 업종 마케팅 뉴스레터를 보내드립니다.\n이번 호에는 2026 온라인 광고 시장 트렌드와 업종별 성과 포인트를 담았습니다.\n\n아래 링크에서 이번 호 뉴스레터를 확인해 주세요.\n{자료링크}\n\n감사합니다.\n위플랫폼 드림`,
   };
 
@@ -449,8 +449,9 @@
               <label class="field"><span>회신 받을 주소 (선택)</span><input id="mReply" placeholder="비워두면 ${esc(META.smtp.replyTo || META.smtp.from || '')}"></label>
             </div>
             <label class="check mb"><input type="checkbox" id="mAdMark"><span class="lbl">제목 앞에 <b>(광고)</b> 표기 — 광고성 메일 표시가 필요할 때 켭니다. 하단의 발신자 정보 · 수신거부 링크는 항상 자동으로 붙습니다.</span></label>
-            <label class="field"><span>제목 *</span><input id="mSubject" value="${isNews ? '[위플랫폼] {{업종}} 업종 마케팅 뉴스레터' : '[위플랫폼] {{업종}} 업종 광고 성과 레퍼런스 및 무료 진단 제안'}"></label>
+            <label class="field"><span>제목 *</span><input id="mSubject" value="${isNews ? '[위플랫폼] {{업종}} 업종 마케팅 뉴스레터' : '[위플랫폼] {{업종}} 업종 광고 성과 레퍼런스 및 광고 진단 제안'}"></label>
             <label class="field"><span>본문 *</span><textarea id="mBodyText" style="min-height:260px">${esc(DEFAULT_BODY[kind])}</textarea></label>
+            <span class="help" id="mSpamWarn" style="color:#9A6A0C"></span>
             <div class="inline">
               <input class="input" style="width:230px" id="mTestTo" placeholder="테스트 수신 주소">
               <button class="btn" id="mTest">테스트 발송</button>
@@ -511,6 +512,11 @@
     try { preset = sessionStorage.getItem('wp_mail_industry') || ''; sessionStorage.removeItem('wp_mail_industry'); } catch { /* noop */ }
     if (preset && !isNews && META.industries.includes(preset)) { const sel = $('#mIndustry', container); sel.value = preset; sel.dispatchEvent(new Event('change')); }
 
+    // 받는 쪽 스팸 필터(네이버·Gmail)가 광고로 분류할 때 가장 먼저 보는 표현. 막지는 않고 알려만 준다.
+    const SPAM_WORDS = /무료|0원|1+1|사은품|특가|할인|파격|100%|지금 바로|클릭|!!|대박|당첨/g;
+    const spamWords = () => [...new Set(((($('#mSubject', container).value || '') + ' ' + ($('#mBodyText', container).value || '')).match(SPAM_WORDS)) || [])];
+    const showSpamWarn = () => { const w = spamWords(); const el = $('#mSpamWarn', container); if (el) el.textContent = w.length ? `스팸 필터가 자주 걸러내는 표현이 있습니다: ${w.join(', ')} — 다른 말로 바꾸면 수신함 도착률이 올라갑니다.` : ''; };
+    $('#mSubject', container).oninput = showSpamWarn; $('#mBodyText', container).oninput = showSpamWarn; showSpamWarn();
     const payload = () => ({
       kind, industry: $('#mIndustry', container).value, documentId: docSel.value || null,
       attachFile: !!(docSel.value && $('#mAttach', container).checked),
@@ -553,7 +559,8 @@
       if (!r.ok) return toast('발송 가능한 대상이 없습니다.', 'bad');
       const qn = isApi ? await api('/mail/quota').catch(() => null) : null;
       const over = qn && qn.limit ? Math.max(0, r.ok - qn.remaining) : 0;
-      if (!(await confirmBox(`${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)${over ? ` — 오늘 남은 한도가 ${fmt(qn.remaining)}건이라 ${fmt(over)}건은 다음 날 ${qn.startHour}시에 자동 발송됩니다.` : ''}`))) return;
+      const sw = spamWords();
+      if (!(await confirmBox(`${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)${sw.length ? ` — 스팸 필터가 자주 걸러내는 표현(${sw.join(', ')})이 있습니다.` : ''}${over ? ` — 오늘 남은 한도가 ${fmt(qn.remaining)}건이라 ${fmt(over)}건은 다음 날 ${qn.startHour}시에 자동 발송됩니다.` : ''}`))) return;
       $('#mSend', container).disabled = true;
       try { const res = await api('/mail/send', { method: 'POST', body: p }); toast(`발송을 시작했습니다. (${fmt(res.total)}건${over ? ` · ${fmt(Math.min(over, res.total))}건은 다음 날 예약` : ''})`, 'ok'); location.hash = '#/mail/history'; }
       catch (e) { toast(e.message, 'bad'); $('#mSend', container).disabled = false; }
