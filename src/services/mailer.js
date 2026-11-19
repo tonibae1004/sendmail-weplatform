@@ -4,6 +4,7 @@
 //   보조(gmail) : Gmail SMTP(앱 비밀번호). 보낸 사람이 Gmail 주소로 바뀌므로 비상용. Render에서는 중계 Worker 필요.
 //   보류(hiworks): 하이웍스 SMTP. 정보만 보관하고 쓰지 않는다.
 const nodemailer = require('nodemailer');
+const { Readable } = require('stream');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -68,10 +69,10 @@ function smtpConfig() {
     // 중계 Worker는 데이터 보관소(DATA_STORE_*)와 같은 Worker·같은 비밀키를 쓰므로, 따로 적지 않았으면 그 값을 그대로 쓴다
     relayUrl: (getConfig('MAIL_RELAY_URL') || process.env.DATA_STORE_URL || '').trim().replace(/\/+$/, ''),
     relaySecret: getConfig('MAIL_RELAY_SECRET') || String(process.env.DATA_STORE_SECRET || '').trim(),
-    // ---- Gmail 스팸 방지 발송(기본 켜짐): 한 번에 한 통씩, 통마다 30~60초 간격, 하루 발송 상한 ----
-    // 개인 Gmail로 같은 메일을 빠르게 몰아 보내면 받는 쪽 Gmail이 스팸으로 분류하므로 사람이 보내는 속도에 가깝게 늦춘다.
-    // 끄려면 GMAIL_SAFE_MODE=false (권장하지 않음). 한도를 넘은 건은 다음 날 MAIL_SCHEDULE_HOUR시로 예약된다.
-    paced: provider === 'gmail' && String(getConfig('GMAIL_SAFE_MODE') || 'true').trim().toLowerCase() !== 'false',
+    // ---- Gmail 천천히 보내기(기본 꺼짐): 켜면 한 번에 한 통씩, 통마다 30~60초 간격, 하루 발송 상한 ----
+    // 기본은 중계 묶음 발송(빠름). 받는 쪽에서 스팸 분류가 잦아지면 GMAIL_SAFE_MODE=true 로 켠다.
+    // 켜진 상태에서 한도를 넘은 건은 다음 날 MAIL_SCHEDULE_HOUR시로 예약된다.
+    paced: provider === 'gmail' && String(getConfig('GMAIL_SAFE_MODE') || 'false').trim().toLowerCase() === 'true',
     ...pacedNumbers(),
   };
 }
@@ -455,11 +456,9 @@ function startScheduler() {
         db.prepare("UPDATE sends SET status = 'queued', scheduled_at = NULL WHERE campaign_id = ? AND status = 'scheduled' AND scheduled_at <= datetime('now','localtime')").run(cid);
         runCampaign(cid);
       }
-      // Gmail 천천히 보내기 중 서버가 재시작·절전되어 끊긴 캠페인: 남은 대기 건부터 이어서 보낸다
-      if (mailProvider() === 'gmail' && smtpConfig().paced) {
-        const cut = db.prepare("SELECT id FROM campaigns WHERE status = 'sending' AND EXISTS (SELECT 1 FROM sends WHERE sends.campaign_id = campaigns.id AND sends.status = 'queued')").all();
-        for (const c of cut) if (!running.has(c.id)) runCampaign(c.id);
-      }
+      // 발송 중 서버가 재시작(메모리 초과·배포·절전)되어 끊긴 캠페인: 남은 대기 건부터 이어서 보낸다
+      const cut = db.prepare("SELECT id FROM campaigns WHERE status = 'sending' AND EXISTS (SELECT 1 FROM sends WHERE sends.campaign_id = campaigns.id AND sends.status = 'queued')").all();
+      for (const c of cut) if (!running.has(c.id)) runCampaign(c.id);
     } catch (e) { console.error('[mailer] 예약 발송 확인 오류:', e.message); }
     const t = setTimeout(tick, 60 * 1000); if (t.unref) t.unref();
   };
@@ -490,10 +489,12 @@ function relaySender(SMTP) {
   async function callOnce(pathname, extraHeaders, body, timeoutMs = 180000) {
     let res;
     try {
+      // body 가 함수면 요청마다 새로 만든다(스트림은 한 번만 읽을 수 있어 재시도 때 다시 만들어야 한다)
+      const payload = typeof body === 'function' ? body() : body;
       res = await fetch(SMTP.relayUrl + pathname, {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + SMTP.relaySecret, 'X-Smtp-Host': SMTP.host, 'X-Smtp-Port': String(SMTP.port), 'X-Smtp-User': b64(SMTP.user), 'X-Smtp-Pass': b64(SMTP.pass), ...extraHeaders },
-        body, signal: AbortSignal.timeout(timeoutMs),
+        body: payload, signal: AbortSignal.timeout(timeoutMs), ...(payload && typeof payload.pipe === 'function' ? { duplex: 'half' } : {}),
       });
     } catch (e) {
       const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e.cause && e.cause.message) || e.message)); err.relay = 'unreachable'; throw err;
@@ -517,7 +518,10 @@ function relaySender(SMTP) {
     async sendBatch(from, messages, shared = null, timeoutMs) {
       const meta = Buffer.from(JSON.stringify({ messages }), 'utf8');
       const head = Buffer.alloc(4); head.writeUInt32BE(meta.length);
-      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, Buffer.concat(shared ? [head, meta, shared] : [head, meta]), timeoutMs);
+      const parts = shared ? [head, meta, shared] : [head, meta];
+      const length = parts.reduce((n, p) => n + p.length, 0);
+      // 공통 첨부(수 MB~15MB)를 요청마다 이어 붙여 복사하지 않고 조각 그대로 스트림으로 보낸다 — 동시에 여러 줄이 돌 때 메모리 봉우리를 낮춘다
+      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'Content-Length': String(length), 'X-Mail-From': from }, () => Readable.from(parts.slice(), { objectMode: false }), timeoutMs);
     },
     close() {},
   };
@@ -557,6 +561,19 @@ function explainSmtpError(e) {
   return msg;
 }
 
+// 파일을 MIME base64 본문(76자마다 CRLF)으로 바꾼다. 통째로 문자열을 만들지 않고 57바이트(=76자) 단위로 써서 메모리 봉우리를 낮춘다.
+function base64Lines(buf) {
+  const LINE = 57 * 1024;                                    // 57바이트 → 76자, 1024줄 단위로 처리
+  const lines = Math.ceil(buf.length / 57);
+  const out = Buffer.allocUnsafe(Math.ceil(buf.length / 3) * 4 + lines * 2);
+  let o = 0;
+  for (let p = 0; p < buf.length; p += LINE) {
+    const chunk = buf.subarray(p, Math.min(buf.length, p + LINE)).toString('base64');
+    for (let i = 0; i < chunk.length; i += 76) { o += out.write(chunk.slice(i, i + 76), o, 'latin1'); out[o++] = 13; out[o++] = 10; }
+  }
+  return out.subarray(0, o);
+}
+
 async function runSmtpCampaign(cid, camp, doc) {
   const mc = mailConfig();
   const SMTP = smtpConfig();
@@ -578,7 +595,12 @@ async function runSmtpCampaign(cid, camp, doc) {
   const attachment = camp.attach_file && doc ? docFile(doc) : null;
   const placeholder = attachment ? crypto.randomBytes(48) : null;              // base64 64자 → 한 줄
   const placeholderB64 = placeholder ? placeholder.toString('base64') : '';
-  const sharedAttachment = attachment ? Buffer.from(fs.readFileSync(attachment.path).toString('base64').match(/.{1,76}/g).join('\r\n'), 'latin1') : null;
+  const sharedAttachment = attachment ? base64Lines(fs.readFileSync(attachment.path)) : null;
+  // 첨부가 있으면 메일 하나에 수십 초가 걸리고(10MB ≈ 1분) 중계 Worker도 요청마다 첨부(base64)를 통째로 들고 있어야 하므로,
+  // 묶음 크기와 동시 줄 수를 첨부 크기에 맞춰 줄인다 (서버 512MB · Worker 128MB 안에서 돌게).
+  const perMailMs = Math.ceil(1500 + (attachment ? attachment.size / 1048576 * 6500 : 0));
+  const lanes = Math.max(1, Math.min(SMTP.concurrency, Math.max(1, queue.length), sharedAttachment ? Math.max(1, Math.floor(48 * 1048576 / sharedAttachment.length)) : SMTP.concurrency));
+  const batchTimeoutMs = (n) => Math.ceil(Math.max(180000, 60000 + n * perMailMs * 2));   // AbortSignal.timeout 은 정수만 받는다
   let aborted = false;
   const stop = (reason) => { if (!aborted) setCampaignError(cid, reason); aborted = true; };
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
@@ -598,7 +620,7 @@ async function runSmtpCampaign(cid, camp, doc) {
             if (!raw.endsWith('\r\n')) raw += '\r\n';
             const at = placeholderB64 ? raw.indexOf(placeholderB64) : -1;
             const msg = at >= 0 ? { to: mail.to, pre: raw.slice(0, at), post: raw.slice(at + placeholderB64.length), shared: true } : { to: mail.to, pre: raw, post: '', shared: false };
-            const res = await t.sendBatch(SMTP.from, [msg], msg.shared ? sharedAttachment : null);
+            const res = await t.sendBatch(SMTP.from, [msg], msg.shared ? sharedAttachment : null, batchTimeoutMs(1));
             const r = Array.isArray(res.results) ? res.results[0] : null;
             if (r && r.ok) return;
             const err = new Error(r ? (r.error || '발송 실패') : '중계 서버가 발송 결과를 돌려주지 않았습니다.');
@@ -655,10 +677,8 @@ async function runSmtpCampaign(cid, camp, doc) {
     // 중계 서버: 한 번의 접속·로그인으로 여러 통
     const pending = queue.slice();
     const attempts = new Map();
-    // 묶음 크기: 첨부가 있으면 메일 하나에 수십 초가 걸리므로(10MB ≈ 1분) 중계 요청 하나가 시간 제한 안에 끝나게 작게 잡는다
-    const perMailMs = Math.ceil(1500 + (attachment ? attachment.size / 1048576 * 6500 : 0));
-    const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / SMTP.concurrency), Math.floor(150000 / perMailMs)));
-    const batchTimeoutMs = Math.ceil(Math.max(180000, 60000 + chunkSize * perMailMs * 2));   // AbortSignal.timeout 은 정수만 받는다
+    // 묶음 크기: 중계 요청 하나가 시간 제한 안에 끝나게 잡는다 (첨부가 크면 묶음도 작아진다)
+    const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / lanes), Math.floor(150000 / perMailMs)));
     let cooldownUntil = 0, stalls = 0;
     async function worker() {
       while (!aborted) {
@@ -677,7 +697,7 @@ async function runSmtpCampaign(cid, camp, doc) {
         }
         tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
         let res;
-        try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null, batchTimeoutMs); }
+        try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null, batchTimeoutMs(messages.length)); }
         catch (e) {
           const reason = explainSmtpError(e);
           if (isFatal(e, reason)) { stop(reason); return; }
@@ -705,7 +725,7 @@ async function runSmtpCampaign(cid, camp, doc) {
         if (!results.length) { if (++stalls >= 4) { stop('중계 서버가 메일을 처리하지 못했습니다. 잠시 뒤 재시도 해주세요.'); return; } cooldownUntil = Date.now() + 2000; } else stalls = 0;
       }
     }
-    await Promise.all(Array.from({ length: Math.min(SMTP.concurrency, Math.max(1, pending.length)) }, worker));
+    await Promise.all(Array.from({ length: lanes }, worker));
   } else {
     // 직접 접속: 동시에 여러 줄
     let next = 0;
