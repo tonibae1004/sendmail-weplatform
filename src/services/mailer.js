@@ -4,7 +4,11 @@
 //   보조(gmail) : Gmail SMTP(앱 비밀번호). 보낸 사람이 Gmail 주소로 바뀌므로 비상용. Render에서는 중계 Worker 필요.
 //   보류(hiworks): 하이웍스 SMTP. 정보만 보관하고 쓰지 않는다.
 const nodemailer = require('nodemailer');
-const { Readable } = require('stream');
+const http = require('http');
+const https = require('https');
+// 중계 Worker 호출 전용 연결 풀 (HTTP/1.1, 요청마다 독립된 연결 · 끝난 연결은 재사용)
+const RELAY_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 16 });
+const RELAY_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 16 });
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -489,24 +493,38 @@ function relaySender(SMTP) {
     note(RELAY_CONNECT_RETRIES, false, null, lastErr);
     throw lastErr;
   }
+  // 내장 fetch(undici 8)는 Cloudflare와 HTTP/2 연결 하나에 모든 요청을 겹쳐 보낸다. 여러 줄이 큰 첨부 묶음을 동시에 올리면
+  // Cloudflare가 그 연결의 스트림을 NGHTTP2_ENHANCE_YOUR_CALM 으로 끊어 캠페인이 멈췄다 → 요청마다 독립된 HTTP/1.1 연결로 보낸다.
+  // body: Buffer 또는 Buffer 배열(공통 첨부를 복사하지 않고 조각 그대로 쓴다), 없으면 빈 본문
   async function callOnce(pathname, extraHeaders, body, timeoutMs = 180000) {
-    let res;
-    try {
-      // body 가 함수면 요청마다 새로 만든다(스트림은 한 번만 읽을 수 있어 재시도 때 다시 만들어야 한다)
-      const payload = typeof body === 'function' ? body() : body;
-      res = await fetch(SMTP.relayUrl + pathname, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + SMTP.relaySecret, 'X-Smtp-Host': SMTP.host, 'X-Smtp-Port': String(SMTP.port), 'X-Smtp-User': b64(SMTP.user), 'X-Smtp-Pass': b64(SMTP.pass), ...extraHeaders },
-        body: payload, signal: AbortSignal.timeout(timeoutMs), ...(payload && typeof payload.pipe === 'function' ? { duplex: 'half' } : {}),
+    const parts = body == null ? [] : (Array.isArray(body) ? body : [body]);
+    const length = parts.reduce((n, p) => n + p.length, 0);
+    const url = new URL(SMTP.relayUrl + pathname);
+    const mod = url.protocol === 'http:' ? http : https;
+    const { status, text } = await new Promise((resolve, reject) => {
+      const req = mod.request(url, {
+        method: 'POST', agent: url.protocol === 'http:' ? RELAY_HTTP_AGENT : RELAY_HTTPS_AGENT,
+        headers: { Authorization: 'Bearer ' + SMTP.relaySecret, 'X-Smtp-Host': SMTP.host, 'X-Smtp-Port': String(SMTP.port), 'X-Smtp-User': b64(SMTP.user), 'X-Smtp-Pass': b64(SMTP.pass), ...extraHeaders, 'Content-Length': String(length) },
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => { clearTimeout(timer); resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }); });
+        res.on('error', fail);
       });
-    } catch (e) {
-      const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e.cause && e.cause.message) || e.message)); err.relay = 'unreachable'; throw err;
-    }
+      const timer = setTimeout(() => req.destroy(new Error(`응답 시간 초과 (${Math.round(timeoutMs / 1000)}초)`)), timeoutMs);
+      function fail(e) {
+        clearTimeout(timer);
+        const err = new Error('중계 서버에 연결하지 못했습니다: ' + ((e && e.message) || e)); err.relay = 'unreachable'; reject(err);
+      }
+      req.on('error', fail);
+      for (const p of parts) req.write(p);
+      req.end();
+    });
     let data = {};
-    try { data = await res.json(); } catch { /* JSON이 아닌 응답 */ }
-    if (res.ok && data.ok) return data;
-    const err = new Error(data.error || `중계 서버 오류 (HTTP ${res.status})`);
-    err.relay = res.status === 401 ? 'secret' : (data.stage || 'http');
+    try { data = JSON.parse(text); } catch { /* JSON이 아닌 응답 */ }
+    if (status >= 200 && status < 300 && data.ok) return data;
+    const err = new Error(data.error || `중계 서버 오류 (HTTP ${status})`);
+    err.relay = status === 401 ? 'secret' : (data.stage || 'http');
     err.responseCode = data.code || undefined;
     throw err;
   }
@@ -521,10 +539,8 @@ function relaySender(SMTP) {
     async sendBatch(from, messages, shared = null, timeoutMs) {
       const meta = Buffer.from(JSON.stringify({ messages }), 'utf8');
       const head = Buffer.alloc(4); head.writeUInt32BE(meta.length);
-      const parts = shared ? [head, meta, shared] : [head, meta];
-      const length = parts.reduce((n, p) => n + p.length, 0);
-      // 공통 첨부(수 MB~15MB)를 요청마다 이어 붙여 복사하지 않고 조각 그대로 스트림으로 보낸다 — 동시에 여러 줄이 돌 때 메모리 봉우리를 낮춘다
-      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'Content-Length': String(length), 'X-Mail-From': from }, () => Readable.from(parts.slice(), { objectMode: false }), timeoutMs);
+      // 공통 첨부(수 MB~15MB)를 요청마다 이어 붙여 복사하지 않고 조각 그대로 보낸다 — 동시에 여러 줄이 돌 때 메모리 봉우리를 낮춘다
+      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, shared ? [head, meta, shared] : [head, meta], timeoutMs);
     },
     close() {},
   };
