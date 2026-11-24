@@ -837,5 +837,5 @@ module.exports = {
   mailProvider, mailConfig, smtpConfig, mailStatus, smtpStatus, publicUrl,
   createCampaign, runCampaign, startScheduler, sendTestMail, verifySmtp, verifyProvider,
   applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError, attachProblem, ATTACH_MAX_BYTES,
-  quotaStatus: P.quotaStatus,
+  quotaStatus: P.quotaStatus, gmailSentToday,
 };

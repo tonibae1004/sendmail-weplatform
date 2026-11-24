@@ -413,13 +413,26 @@ router.get('/mail/campaigns/:id', (req, res) => {
   const c = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(req.params.id);
   if (!c) return res.status(404).json({ error: 'not found' });
   const sends = db.prepare('SELECT * FROM sends WHERE campaign_id = ? ORDER BY id').all(c.id);
-  res.json({ campaign: c, sends });
+  res.json({ campaign: c, sends, gmailSentToday: mailer.gmailSentToday() });
 });
+// 반송·수신거부로 실패한 주소는 다시 보내면 발신 평판만 떨어지므로 재발송 대상에서 뺀다
+const RETRYABLE_FAILED = "status='failed' AND error NOT LIKE '반송%' AND error NOT LIKE '%수신거부%' AND unsubscribed_at IS NULL";
 router.post('/mail/campaigns/:id/retry', (req, res) => {
-  db.prepare("UPDATE sends SET status='queued', error='' WHERE campaign_id = ? AND status='failed'").run(req.params.id);
-  db.prepare("UPDATE campaigns SET failed = 0, status = 'queued' WHERE id = ?").run(req.params.id);
-  mailer.runCampaign(Number(req.params.id));
-  res.json({ ok: true });
+  const id = Number(req.params.id);
+  const n = db.prepare(`UPDATE sends SET status='queued', error='' WHERE campaign_id = ? AND ${RETRYABLE_FAILED}`).run(id).changes;
+  db.prepare("UPDATE campaigns SET failed = MAX(0, failed - ?), status = 'queued', error = '' WHERE id = ?").run(n, id);
+  mailer.runCampaign(id);
+  res.json({ ok: true, requeued: n });
+});
+// 오류로 멈춘 캠페인의 남은 대기 건만 이어서 보낸다 (실패 건은 건드리지 않는다)
+router.post('/mail/campaigns/:id/resume', (req, res) => {
+  const id = Number(req.params.id);
+  const c = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(id);
+  if (!c) return res.status(404).json({ error: 'not found' });
+  const queued = db.prepare("SELECT COUNT(*) n FROM sends WHERE campaign_id = ? AND status = 'queued'").get(id).n;
+  if (!queued) return res.status(400).json({ error: '이어 보낼 대기 건이 없습니다.' });
+  if (c.status !== 'sending') { db.prepare("UPDATE campaigns SET status = 'queued', error = '' WHERE id = ?").run(id); mailer.runCampaign(id); }
+  res.json({ ok: true, queued });
 });
 // 예약 건을 지금 바로 발송 (오늘 남은 한도 안에서 나가고, 넘치는 건은 다시 예약된다)
 router.post('/mail/campaigns/:id/run-now', (req, res) => {

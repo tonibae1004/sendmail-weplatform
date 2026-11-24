@@ -38,7 +38,7 @@
     return { root, close, el: root.querySelector('.modal') };
   }
   const confirmBox = (msg) => new Promise((resolve) => {
-    const m = modal(`<div class="modal-head"><h3>확인</h3></div><p>${esc(msg)}</p><div class="modal-foot"><button class="btn" data-close>취소</button><button class="btn btn-primary" id="cfOk">확인</button></div>`);
+    const m = modal(`<div class="modal-head"><h3>확인</h3></div><p style="white-space:pre-line">${esc(msg)}</p><div class="modal-foot"><button class="btn" data-close>취소</button><button class="btn btn-primary" id="cfOk">확인</button></div>`);
     $('#cfOk', m.el).onclick = () => { m.close(); resolve(true); };
     m.root.querySelector('.modal-bg').addEventListener('click', () => resolve(false), { once: true });
     $$('[data-close]', m.root).forEach(b => b.addEventListener('click', () => resolve(false)));
@@ -630,13 +630,16 @@
   }
 
   async function openCampaign(id, onChange) {
-    const { campaign: c, sends } = await api('/mail/campaigns/' + id);
+    const { campaign: c, sends, gmailSentToday } = await api('/mail/campaigns/' + id);
     const nSched = sends.filter(s => s.status === 'scheduled').length;
+    // 오류로 멈춘 뒤 남은 대기 건 · 다시 보내도 되는 실패 건 (반송·수신거부는 제외)
+    const nQueued = c.status !== 'sending' && c.status !== 'queued' ? sends.filter(s => s.status === 'queued').length : 0;
+    const nRetry = sends.filter(s => s.status === 'failed' && !/^반송|수신거부/.test(s.error || '') && !s.unsubscribed_at).length;
     const nDeliv = sends.filter(s => s.delivered_at).length, nOpen = sends.filter(s => s.doc_opens > 0).length, nUnsub = sends.filter(s => s.unsubscribed_at).length;
     const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 자료 ${esc(c.document_title || '없음')}${c.attach_file ? ' (파일 첨부)' : ''} · 발송자 ${esc(c.sender_name)}${c.ad_mark ? ' · (광고) 표기' : ''}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
       <div class="stat-line mb"><span>대상 <b>${c.total}</b></span><span style="color:var(--ok)">발송 <b>${c.sent}</b></span><span style="color:var(--bad)">실패 <b>${c.failed}</b></span><span class="muted">제외 ${c.skipped}</span>${nSched ? `<span style="color:var(--accent-2,#1c8fd1)">예약 <b>${nSched}</b></span>` : ''}<span>${statusTag(c.status)}</span>
         <span class="muted small" title="발송사 웹훅·자료 링크로 확인된 값">전달확인 ${nDeliv} · 자료열람 ${nOpen}${nUnsub ? ` · 수신거부 ${nUnsub}` : ''}</span>
-        <span style="flex:1"></span>${nSched ? `<button class="btn btn-xs" id="runNow" title="예약된 건을 지금 보냅니다 (오늘 한도가 남아 있어야 실제로 나갑니다)">예약 건 지금 발송</button>` : ''}${c.failed ? `<button class="btn btn-xs" id="retry">실패 건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
+        <span style="flex:1"></span>${nSched ? `<button class="btn btn-xs" id="runNow" title="예약된 건을 지금 보냅니다 (오늘 한도가 남아 있어야 실제로 나갑니다)">예약 건 지금 발송</button>` : ''}${nQueued ? `<button class="btn btn-xs btn-accent" id="resume" title="멈추기 전 대기 중이던 건만 이어서 보냅니다">남은 ${nQueued}건 이어 보내기</button>` : ''}${nRetry ? `<button class="btn btn-xs" id="retry" title="반송·수신거부 건은 다시 보내지 않습니다">실패 ${nRetry}건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
       <div class="inline mb"><span class="small muted">선택 항목 회신상태 일괄 변경:</span>${['회신', '관심', '미팅', '거절', '미응답'].map(s => `<button class="btn btn-xs" data-bulk="${s}">${s}</button>`).join('')}</div>
       <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="sAll"></th><th>업체명</th><th>이메일</th><th>업종</th><th>발송</th><th>발송사</th><th>확인</th><th>회신상태</th><th>메모</th><th title="뉴스레터 수신 동의">뉴스레터</th><th>발송시각</th></tr></thead>
       <tbody>${sends.map(s => `<tr><td><input type="checkbox" class="srow" value="${s.id}" ${s.status !== 'sent' ? 'disabled' : ''}></td><td>${esc(s.company_name || '-')}</td><td class="small">${esc(s.email)}</td><td class="small">${esc(s.industry || '')}</td><td>${statusTag(s.status)}${s.error ? `<div class="small muted" title="${esc(s.error)}">${esc(s.error.slice(0, 40))}</div>` : ''}</td>
@@ -652,6 +655,13 @@
     $$('[data-bulk]', m.el).forEach(b => b.onclick = async () => { const ids = $$('.srow:checked', m.el).map(c => Number(c.value)); if (!ids.length) return toast('항목을 선택해 주세요.', 'bad'); await api('/mail/sends/bulk-status', { method: 'POST', body: { ids, reply_status: b.dataset.bulk } }); toast(`${ids.length}건 변경`, 'ok'); m.close(); openCampaign(id, onChange); });
     const rn = $('#runNow', m.el); if (rn) rn.onclick = async () => { await api(`/mail/campaigns/${id}/run-now`, { method: 'POST' }); toast('예약 건 발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
     const r = $('#retry', m.el); if (r) r.onclick = async () => { await api(`/mail/campaigns/${id}/retry`, { method: 'POST' }); toast('재발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
+    const rs = $('#resume', m.el); if (rs) rs.onclick = async () => {
+      const gmail = META.smtp && META.smtp.provider === 'gmail';
+      const total = (gmailSentToday || 0) + nQueued;
+      const warn = gmail ? `\n\n오늘 Gmail로 ${fmt(gmailSentToday || 0)}통을 보냈습니다. 이어 보내면 오늘 ${fmt(total)}통이 됩니다.${total > 450 ? ' 무료 Gmail은 하루 약 500통이 상한이라, 넘으면 계정 발송이 최대 하루 막힐 수 있습니다.' : ''}` : '';
+      if (!(await confirmBox(`남은 대기 ${fmt(nQueued)}건을 이어서 보낼까요?${warn}`))) return;
+      try { await api(`/mail/campaigns/${id}/resume`, { method: 'POST' }); toast('이어 보내기를 시작했습니다.', 'ok'); m.close(); onChange && onChange(); } catch (e) { toast(e.message, 'bad'); }
+    };
   }
 
   // =====================================================================
