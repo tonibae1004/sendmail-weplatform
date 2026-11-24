@@ -480,24 +480,48 @@ router.post('/blocked/bulk-delete', (req, res) => {
 router.post('/blocked/import', memUpload.single('file'), wrap(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: '파일을 첨부해 주세요.' });
   const rows = parseWorkbook(req.file.buffer);
-  const added = importBlockedRows(rows.map(r => ({ name: r.name, website: r.website, email: r.email, phone: r.phone, reason: r.reason || r.note })));
-  res.json({ parsed: rows.length, added });
+  const today = new Date().toISOString().slice(0, 10);
+  const items = [];
+  for (const r of rows) {
+    const reason = r.reason || r.note;
+    items.push({ name: r.name, website: r.website, email: r.email, phone: r.phone, reason, registered_at: today });
+    // 머리글 없는 도메인 목록에서 옆 열에 따로 적힌 도메인도 한 건씩 등록
+    for (const w of r.extraWebsites || []) items.push({ website: w, reason, registered_at: today });
+  }
+  const { added, skipped } = importBlockedRows(items);
+  res.json({ parsed: rows.length, added, skipped });
 }));
+// 영업정지 일괄 등록. 업체명이 비면 도메인(또는 이메일)을 이름으로 쓴다.
+// 중복 판단: 이 행이 막는 업체명·도메인·이메일이 이미 모두 등록돼 있을 때만 건너뛴다
+// (업체명만 보면 '판촉물'처럼 분류가 같은 여러 도메인이 첫 건만 들어간다)
 function importBlockedRows(items) {
-  const exists = db.prepare("SELECT id FROM blocked WHERE lower(replace(name,' ','')) = ?");
+  const keyName = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+  const domainsOf = (w) => String(w || '').split(/\s+/).map(normalizeDomain).filter((d) => d && d.includes('.'));
+  const names = new Set(), domains = new Set(), emails = new Set();
+  for (const r of db.prepare('SELECT name, website, email FROM blocked').all()) {
+    if (r.name) names.add(keyName(r.name));
+    domainsOf(r.website).forEach((d) => domains.add(d));
+    splitEmails(r.email).forEach((e) => emails.add(e));
+  }
   const insert = db.prepare('INSERT INTO blocked(name, website, email, phone, reason, registered_at) VALUES (?, ?, ?, ?, ?, ?)');
-  let added = 0;
+  let added = 0, skipped = 0;
   db.prepare('BEGIN').run();
   try {
     for (const it of items) {
-      const name = (it.name || '').trim(); if (!name) continue;
-      if (exists.get(name.replace(/\s+/g, '').toLowerCase())) continue;
+      const realName = String(it.name || '').trim();
+      const ds = domainsOf(it.website), es = splitEmails(it.email);
+      const name = realName || ds[0] || es[0] || String(it.website || '').trim();
+      if (!name) continue;
+      const isNew = (realName && !names.has(keyName(realName))) || ds.some((d) => !domains.has(d)) || es.some((e) => !emails.has(e))
+        || (!realName && !ds.length && !es.length && !names.has(keyName(name)));
+      if (!isNew) { skipped++; continue; }
       insert.run(name, it.website || '', it.email || '', it.phone || '', it.reason || '', it.registered_at || '');
+      names.add(keyName(name)); ds.forEach((d) => domains.add(d)); es.forEach((e) => emails.add(e));
       added++;
     }
     db.prepare('COMMIT').run();
   } catch (e) { db.prepare('ROLLBACK').run(); throw e; }
-  return added;
+  return { added, skipped };
 }
 router.post('/blocked/sync-sheet', wrap(async (req, res) => {
   const url = req.body.url || getConfig('BLOCKED_SHEET_CSV');
@@ -512,7 +536,7 @@ router.post('/blocked/sync-sheet', wrap(async (req, res) => {
     const phones = (info.match(/(?:0\d{1,2}|1\d{3})[\s\-]?\d{3,4}[\s\-]?\d{4}/g) || []);
     items.push({ name, website: urls.join(' '), email: emails.join(' '), phone: phones.join(' '), registered_at: date });
   }
-  const added = importBlockedRows(items);
+  const { added } = importBlockedRows(items);
   res.json({ fetched: items.length, added });
 }));
 

@@ -706,7 +706,7 @@
         </div>`;
       $('#bf', container).onsubmit = async (e) => { e.preventDefault(); try { await api('/blocked', { method: 'POST', body: Object.fromEntries(new FormData(e.target).entries()) }); toast('추가했습니다.', 'ok'); draw(); } catch (err) { toast(err.message, 'bad'); } };
       let file = null; fileDrop($('#dzBlocked', container), f => { file = f; $('#bUpload', container).disabled = false; });
-      $('#bUpload', container).onclick = async () => { const fd = new FormData(); fd.append('file', file); try { const r = await api('/blocked/import', { method: 'POST', body: fd }); toast(`${r.added}건 추가 (파일 ${r.parsed}행)`, 'ok'); draw(); } catch (e) { toast(e.message, 'bad'); } };
+      $('#bUpload', container).onclick = async () => { const fd = new FormData(); fd.append('file', file); try { const r = await api('/blocked/import', { method: 'POST', body: fd }); toast(`${fmt(r.added)}건 추가 (파일 ${fmt(r.parsed)}행${r.skipped ? ` · 이미 등록된 ${fmt(r.skipped)}건 제외` : ''})`, 'ok'); draw(); } catch (e) { toast(e.message, 'bad'); } };
       $('#bSync', container).onclick = async () => { $('#bSyncMsg', container).textContent = '가져오는 중…'; try { const r = await api('/blocked/sync-sheet', { method: 'POST', body: {} }); $('#bSyncMsg', container).textContent = `시트 ${fmt(r.fetched)}행 → 신규 ${fmt(r.added)}건 추가`; draw(); } catch (e) { $('#bSyncMsg', container).textContent = e.message; } };
       $('#bsearch', container).onclick = () => { state.q = $('#bq', container).value; state.page = 1; draw(); };
       $('#bq', container).onkeydown = e => { if (e.key === 'Enter') $('#bsearch', container).click(); };

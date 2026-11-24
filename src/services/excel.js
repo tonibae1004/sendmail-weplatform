@@ -41,6 +41,31 @@ function buildColumnMap(headerRow) {
   return map;
 }
 
+// 머리글 행이 없는 시트: 열마다 값의 생김새로 무슨 열인지 정한다.
+//  - 도메인/URL · 이메일 · 전화번호 열은 내용으로 판별 (도메인 열이 여럿이면 첫 열은 website, 나머지는 extraWebsites)
+//  - 글자 열 중 값이 거의 안 겹치는 첫 열은 업체명, 같은 값이 여러 행에 반복되는 열(예: '판촉물', '통합플랫폼 (홈쇼핑)')은 분류라 note
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i;
+const URL_RE = /^(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#]\S*)?$/i;
+const PHONE_RE = /^(?:\+?82[\s-]?)?0?\d{1,2}[\s-]?\d{3,4}[\s-]?\d{4}$/;
+function guessColumns(rows) {
+  const width = rows.reduce((m, r) => Math.max(m, r.length), 0);
+  const cols = [];
+  for (let c = 0; c < width; c++) {
+    const vals = rows.map((r) => String(r[c] ?? '').trim()).filter(Boolean);
+    if (!vals.length) { cols.push('empty'); continue; }
+    const share = (re) => vals.filter((v) => re.test(v)).length / vals.length;
+    if (share(EMAIL_RE) >= 0.6) cols.push('email');
+    else if (share(URL_RE) >= 0.6) cols.push('url');
+    else if (share(PHONE_RE) >= 0.6) cols.push('phone');
+    else cols.push(vals.length >= 5 && new Set(vals).size <= vals.length / 2 ? 'category' : 'text');
+  }
+  const first = (t) => cols.indexOf(t);
+  return {
+    name: first('text'), email: first('email'), phone: first('phone'), note: first('category'),
+    website: first('url'), extraWebsites: cols.map((t, i) => (t === 'url' ? i : -1)).filter((i) => i >= 0 && i !== first('url')),
+  };
+}
+
 // buffer -> [{name, website, email, phone, industry, ...}]
 function parseWorkbook(buffer, opts = {}) {
   const wb = XLSX.read(buffer, { type: 'buffer', raw: false });
@@ -59,17 +84,17 @@ function parseWorkbook(buffer, opts = {}) {
     }
     const map = buildColumnMap(rows[headerIdx]);
     const hasHeader = map.name !== undefined || map.email !== undefined || map.website !== undefined;
+    // 머리글이 없으면 열 내용으로 판별한 위치를 쓴다 (못 찾은 항목은 -1 → 빈 값)
+    const guess = hasHeader ? null : guessColumns(rows);
     for (let i = hasHeader ? headerIdx + 1 : 0; i < rows.length; i++) {
       const r = rows[i];
-      const pick = (f, fallbackIdx) => {
-        const idx = map[f] !== undefined ? map[f] : fallbackIdx;
-        return idx === undefined ? '' : String(r[idx] ?? '').trim();
-      };
+      const cell = (idx) => (idx === undefined || idx < 0 ? '' : String(r[idx] ?? '').trim());
+      const pick = (f) => cell(guess ? guess[f] : map[f]);
       const rec = {
-        name: pick('name', hasHeader ? undefined : 0),
-        website: pick('website', hasHeader ? undefined : 1),
-        email: pick('email', hasHeader ? undefined : 2),
-        phone: pick('phone', hasHeader ? undefined : 3),
+        name: pick('name'),
+        website: pick('website'),
+        email: pick('email'),
+        phone: pick('phone'),
         contact_name: pick('contact_name'),
         industry: pick('industry'),
         category_mid: pick('category_mid'),
@@ -79,7 +104,9 @@ function parseWorkbook(buffer, opts = {}) {
         reason: pick('reason'),
         sheet: sn,
       };
-      if (!rec.name && !rec.email && !rec.website) continue;
+      const extra = guess ? guess.extraWebsites.map(cell).filter(Boolean) : [];
+      if (extra.length) rec.extraWebsites = extra;
+      if (!rec.name && !rec.email && !rec.website && !extra.length) continue;
       out.push(rec);
     }
   }
