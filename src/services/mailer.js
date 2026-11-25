@@ -454,8 +454,30 @@ function markFailed(cid, list, reason) {
   tx(() => { for (const s of list) db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(String(reason).slice(0, 500), s.id); db.prepare('UPDATE campaigns SET failed = failed + ? WHERE id = ?').run(list.length, cid); });
 }
 
+// 예전 코드가 Gmail 하루 한도 거절(5.4.5)을 '인증 실패'로 기록하고 캠페인을 멈춘 건을 되살린다: 실패 → 다음 날 예약
+function repairDailyLimitFailures() {
+  const rows = db.prepare("SELECT id, campaign_id FROM sends WHERE status = 'failed' AND (error LIKE '%5.4.5%' OR error LIKE '%Daily user sending limit%')").all();
+  if (!rows.length) return;
+  const when = P.nextScheduleTime();
+  const byCamp = new Map();
+  rows.forEach((r) => byCamp.set(r.campaign_id, (byCamp.get(r.campaign_id) || 0) + 1));
+  tx(() => {
+    const up = db.prepare("UPDATE sends SET status = 'scheduled', scheduled_at = ?, error = '' WHERE id = ?");
+    for (const r of rows) up.run(when, r.id);
+    for (const [cid, n] of byCamp) {
+      db.prepare('UPDATE campaigns SET failed = MAX(0, failed - ?) WHERE id = ?').run(n, cid);
+      const c = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(cid);
+      if (!c || c.status === 'sending') continue;          // 지금 돌고 있는 캠페인은 그대로 둔다 (남은 대기 건은 발송이 처리)
+      db.prepare("UPDATE sends SET status = 'scheduled', scheduled_at = ? WHERE campaign_id = ? AND status = 'queued'").run(when, cid);
+      finishCampaign(cid);
+    }
+  });
+  console.warn(`[mailer] Gmail 한도 거절로 실패 처리됐던 ${rows.length}건을 ${when} 예약으로 되돌림`);
+}
+
 // 예약 건 실행: 1분마다 시각이 된 예약 건을 대기로 돌리고 캠페인을 다시 돈다
 function startScheduler() {
+  try { repairDailyLimitFailures(); } catch (e) { console.error('[mailer] 한도 실패 건 복구 오류:', e.message); }
   const tick = () => {
     try {
       const due = db.prepare("SELECT DISTINCT campaign_id FROM sends WHERE status = 'scheduled' AND scheduled_at <= datetime('now','localtime')").all().map((r) => r.campaign_id);
@@ -563,12 +585,18 @@ function getTransporter() {
   return transporter;
 }
 
+// Gmail 하루 발송 한도 초과 (550-5.4.5 Daily user sending limit exceeded). 받는 사람 문제가 아니므로 실패로 두지 않고 다음 날로 미룬다.
+const DAILY_LIMIT_RE = /5\.4\.5|daily user sending limit|sending limit exceeded/i;
+const isDailyLimit = (e) => DAILY_LIMIT_RE.test(String((e && e.message) || e || ''));
+const DAILY_LIMIT_MSG = 'Gmail 하루 발송 한도 초과(550 5.4.5): 무료 Gmail은 24시간에 약 500통까지만 보낼 수 있습니다.';
+
 function explainSmtpError(e) {
   const msg = String((e && e.message) || e);
   const code = e && (e.responseCode || e.code);
+  if (isDailyLimit(e)) return DAILY_LIMIT_MSG + ' 남은 건은 다음 날 자동으로 이어 보냅니다.';
   if (e && e.relay === 'unreachable') return msg + ' — 관리 › API 관리의 중계 서버 주소(MAIL_RELAY_URL)를 확인해 주세요.';
   if (e && e.relay === 'secret') return '중계 서버 인증 실패: 중계 비밀키(MAIL_RELAY_SECRET)가 Worker의 RELAY_SECRET과 다릅니다.';
-  if (/534|535|Username and Password not accepted|BadCredentials|Invalid login|authentication failed|Application-specific password|Access denied/i.test(msg)) {
+  if ([534, 535].includes(Number(code)) || /(^|\s)53[45][\s-]|Username and Password not accepted|BadCredentials|Invalid login|authentication failed|Application-specific password|Access denied/i.test(msg)) {
     return '인증 실패(535): 메일 서버가 계정/비밀번호를 거부했습니다. Gmail은 16자리 앱 비밀번호와 2단계 인증을, 하이웍스는 계정 전체 주소와 POP3/SMTP 사용 설정을 확인해 주세요. (서버 응답: ' + msg.replace(/\s+/g, ' ').slice(0, 160) + ')';
   }
   if (e && e.relay === 'connect') return '중계 서버가 메일 서버에 연결하지 못했습니다: ' + msg.slice(0, 160);
@@ -621,7 +649,13 @@ async function runSmtpCampaign(cid, camp, doc) {
   const lanes = Math.max(1, Math.min(SMTP.concurrency, Math.max(1, queue.length), sharedAttachment ? Math.max(1, Math.floor(48 * 1048576 / sharedAttachment.length)) : SMTP.concurrency));
   const batchTimeoutMs = (n) => Math.ceil(Math.max(180000, 60000 + n * perMailMs * 2));   // AbortSignal.timeout 은 정수만 받는다
   let aborted = false;
+  let limited = false;                                     // Gmail 하루 한도에 걸림 → 더 보내지 않고 남은 건을 다음 날로 예약
   const stop = (reason) => { if (!aborted) setCampaignError(cid, reason); aborted = true; };
+  const deferRest = () => {
+    const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
+    scheduleSends(rest, P.nextScheduleTime());
+    console.warn(`[mailer] Gmail 하루 발송 한도 초과 → ${rest.length}건 다음 날 예약`);
+  };
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
   const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
 
@@ -675,6 +709,7 @@ async function runSmtpCampaign(cid, camp, doc) {
             db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id);
             db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
           } catch (e) {
+            if (isDailyLimit(e)) { limited = true; nextPacedAt = Date.now(); return 'limit'; }
             const reason = explainSmtpError(e) + (e && e.ambiguous ? ' (전달 여부를 확인하지 못해 중복 발송을 막으려고 자동 재시도하지 않았습니다.)' : '');
             db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
             db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
@@ -687,11 +722,7 @@ async function runSmtpCampaign(cid, camp, doc) {
         if (outcome === 'stop') break;
       }
     } finally { stopKeepAlive(); }
-    if (limitHit && !aborted) {
-      const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
-      scheduleSends(rest, P.nextScheduleTime());
-      console.warn(`[mailer] Gmail 하루 한도(${SMTP.dailyLimit}통) 도달 → ${rest.length}건 다음 날 예약`);
-    }
+    if (limitHit && !aborted) { limited = false; deferRest(); }
   } else if (SMTP.relayUrl && typeof t.sendBatch === 'function') {
     // 중계 서버: 한 번의 접속·로그인으로 여러 통
     const pending = queue.slice();
@@ -700,9 +731,9 @@ async function runSmtpCampaign(cid, camp, doc) {
     const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / lanes), Math.floor(150000 / perMailMs)));
     let cooldownUntil = 0, stalls = 0;
     async function worker() {
-      while (!aborted) {
+      while (!aborted && !limited) {
         if (cooldownUntil > Date.now()) await sleep(cooldownUntil - Date.now());
-        if (!pending.length) return;
+        if (!pending.length || limited) return;
         const chunk = pending.splice(0, chunkSize);
         const mails = chunk.map((s) => buildMail(s, placeholder));
         const messages = [];
@@ -718,6 +749,7 @@ async function runSmtpCampaign(cid, camp, doc) {
         let res;
         try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null, batchTimeoutMs(messages.length)); }
         catch (e) {
+          if (isDailyLimit(e)) { limited = true; return; }
           const reason = explainSmtpError(e);
           if (isFatal(e, reason)) { stop(reason); return; }
           const tries = Math.max(...chunk.map((s) => attempts.get(s.id) || 0)) + 1;
@@ -730,6 +762,7 @@ async function runSmtpCampaign(cid, camp, doc) {
           results.forEach((r, i) => {
             const s = chunk[i]; if (!s) return;
             if (r.ok) { db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id); sent++; return; }
+            if (isDailyLimit({ message: r.error })) { limited = true; return; }      // 대기(queued)로 남겨 두었다가 다음 날 예약
             const n = (attempts.get(s.id) || 0) + 1; attempts.set(s.id, n);
             if (r.temp && n < 3) { requeue.push(s); return; }
             const reason = explainSmtpError({ message: r.error, responseCode: r.code || undefined, relay: r.stage || 'http' });
@@ -738,6 +771,7 @@ async function runSmtpCampaign(cid, camp, doc) {
           });
           if (sent || failed) db.prepare('UPDATE campaigns SET sent = sent + ?, failed = failed + ? WHERE id = ?').run(sent, failed, cid);
         });
+        if (limited) return;
         const unsent = chunk.slice(results.length);
         if (requeue.length || unsent.length) { pending.push(...requeue, ...unsent); if (requeue.length) cooldownUntil = Date.now() + 4000; }
         if (fatal) { stop(fatal); return; }
@@ -749,7 +783,7 @@ async function runSmtpCampaign(cid, camp, doc) {
     // 직접 접속: 동시에 여러 줄
     let next = 0;
     async function lane() {
-      while (!aborted) {
+      while (!aborted && !limited) {
         const s = queue[next++]; if (!s) return;
         const mail = buildMail(s);
         db.prepare("UPDATE sends SET message_id = ?, provider = ? WHERE id = ?").run(mail.messageId, SMTP.provider, s.id);
@@ -761,6 +795,7 @@ async function runSmtpCampaign(cid, camp, doc) {
           db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id);
           db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
         } catch (e) {
+          if (isDailyLimit(e)) { limited = true; return; }
           const reason = explainSmtpError(e);
           db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
           db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
@@ -771,6 +806,7 @@ async function runSmtpCampaign(cid, camp, doc) {
     }
     await Promise.all(Array.from({ length: Math.min(SMTP.concurrency, Math.max(1, queue.length)) }, lane));
   }
+  if (limited && !aborted) deferRest();
   if (!aborted) finishCampaign(cid);
 }
 
