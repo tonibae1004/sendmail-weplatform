@@ -516,7 +516,7 @@
     if (preset && !isNews && META.industries.includes(preset)) { const sel = $('#mIndustry', container); sel.value = preset; sel.dispatchEvent(new Event('change')); }
 
     // 받는 쪽 스팸 필터(네이버·Gmail)가 광고로 분류할 때 가장 먼저 보는 표현. 막지는 않고 알려만 준다.
-    const SPAM_WORDS = /무료|0원|1+1|사은품|특가|할인|파격|100%|지금 바로|클릭|!!|대박|당첨/g;
+    const SPAM_WORDS = /무료|무상|공짜|0원|1+1|사은품|특가|할인|파격|100%|지금 바로|클릭|!!|대박|당첨/g;
     const spamWords = () => [...new Set(((($('#mSubject', container).value || '') + ' ' + ($('#mBodyText', container).value || '')).match(SPAM_WORDS)) || [])];
     const showSpamWarn = () => { const w = spamWords(); const el = $('#mSpamWarn', container); if (el) el.textContent = w.length ? `스팸 필터가 자주 걸러내는 표현이 있습니다: ${w.join(', ')} — 다른 말로 바꾸면 수신함 도착률이 올라갑니다.` : ''; };
     $('#mSubject', container).oninput = showSpamWarn; $('#mBodyText', container).oninput = showSpamWarn; showSpamWarn();

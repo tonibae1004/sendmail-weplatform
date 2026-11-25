@@ -482,9 +482,21 @@ function repairDailyLimitFailures() {
   console.warn(`[mailer] Gmail 한도 거절로 실패 처리됐던 ${rows.length}건을 ${when} 예약으로 되돌림`);
 }
 
+// 발송 전(대기·예약·발송 중) 캠페인 본문에서 스팸 필터가 보는 '무료·무상·0원' 문구를 새 양식 문구로 바꾼다
+function cleanPendingBodies() {
+  const { cleanFreeWords } = require('../mail-templates');
+  let n = 0;
+  for (const c of db.prepare("SELECT id, subject, body FROM campaigns WHERE status IN ('queued','scheduled','sending','error')").all()) {
+    const body = cleanFreeWords(c.body), subject = cleanFreeWords(c.subject);
+    if (body !== c.body || subject !== c.subject) { db.prepare('UPDATE campaigns SET subject = ?, body = ? WHERE id = ?').run(subject, body, c.id); n++; }
+  }
+  if (n) console.warn(`[mailer] 발송 전 캠페인 ${n}건의 본문에서 무료·무상 문구를 바꿈`);
+}
+
 // 예약 건 실행: 1분마다 시각이 된 예약 건을 대기로 돌리고 캠페인을 다시 돈다
 function startScheduler() {
   try { repairDailyLimitFailures(); } catch (e) { console.error('[mailer] 한도 실패 건 복구 오류:', e.message); }
+  try { cleanPendingBodies(); } catch (e) { console.error('[mailer] 본문 문구 정리 오류:', e.message); }
   const tick = () => {
     try {
       const due = db.prepare("SELECT DISTINCT campaign_id FROM sends WHERE status = 'scheduled' AND scheduled_at <= datetime('now','localtime')").all().map((r) => r.campaign_id);
