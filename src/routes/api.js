@@ -247,7 +247,13 @@ router.post('/mail/smtp/verify', wrap(async (req, res) => {
   res.json({ ok: true, ...(r || {}) });
 }));
 // 오늘 발송 한도 사용량 (Brevo · Resend) 과 예약 대기 건수
-router.get('/mail/quota', (req, res) => res.json(mailer.quotaStatus()));
+router.get('/mail/quota', (req, res) => res.json({ ...mailer.quotaStatus(), gmail: { sentToday: mailer.gmailSentToday(), limit: mailer.smtpConfig().dailyLimit }, nextScheduleAt: mailer.nextScheduleTime() }));
+
+// 업체 한 곳의 이메일 전부: 대표 이메일 + 등록 때 특이사항에 옮겨 둔 "추가 이메일: a@x.com, b@y.com"
+function companyEmails(c) {
+  const extra = /추가 이메일:\s*([^/]*)/.exec(c.note || '');
+  return Array.from(new Set([...splitEmails(c.email), ...(extra ? splitEmails(extra[1]) : [])]));
+}
 
 // 수신 대상 미리보기: 업종/직접입력/기광고주 조합 -> 제외 적용 결과
 function buildRecipients(b) {
@@ -256,8 +262,8 @@ function buildRecipients(b) {
     const where = ["email <> ''"], params = [];
     if (b.industry) { where.push('industry = ?'); params.push(b.industry); }
     if (b.platform) { where.push('platform = ?'); params.push(b.platform); }
-    for (const c of db.prepare(`SELECT id, name, website, email, industry, contact_name FROM companies WHERE ${where.join(' AND ')}`).all(...params)) {
-      list.push({ company_id: c.id, name: c.name, website: c.website, email: c.email, industry: c.industry, contact_name: c.contact_name || '' });
+    for (const c of db.prepare(`SELECT id, name, website, email, industry, contact_name, note FROM companies WHERE ${where.join(' AND ')}`).all(...params)) {
+      for (const email of companyEmails(c)) list.push({ company_id: c.id, name: c.name, website: c.website, email, industry: c.industry, contact_name: c.contact_name || '' });
     }
   }
   // 뉴스레터 수신에 동의한 컨택 업체
@@ -268,12 +274,12 @@ function buildRecipients(b) {
   }
   if (b.target === 'advertisers' || b.target === 'both' || b.includeAdvertisers) {
     for (const a of db.prepare("SELECT id, name, website, email, industry FROM advertisers WHERE email <> ''").all()) {
-      list.push({ name: a.name, website: a.website, email: a.email, industry: a.industry || b.industry || '' });
+      for (const email of splitEmails(a.email)) list.push({ name: a.name, website: a.website, email, industry: a.industry || b.industry || '' });
     }
   }
   if (Array.isArray(b.companyIds) && b.companyIds.length) {
-    const q = db.prepare('SELECT id, name, website, email, industry FROM companies WHERE id = ?');
-    for (const id of b.companyIds) { const c = q.get(id); if (c && c.email) list.push({ company_id: c.id, name: c.name, website: c.website, email: c.email, industry: c.industry }); }
+    const q = db.prepare('SELECT id, name, website, email, industry, contact_name, note FROM companies WHERE id = ?');
+    for (const id of b.companyIds) { const c = q.get(id); if (c) for (const email of companyEmails(c)) list.push({ company_id: c.id, name: c.name, website: c.website, email, industry: c.industry, contact_name: c.contact_name || '' }); }
   }
   if (b.manual) {
     // 직접 입력한 주소: 업체 DB에 같은 이메일이 있으면 업체 정보(담당자 · 업종 · 웹사이트)를 이어 붙인다
@@ -322,14 +328,18 @@ router.get('/companies/emails', (req, res) => {
   const total = db.prepare(`SELECT COUNT(*) AS n FROM companies ${where}`).get(...params).n;
   const seen = new Set();
   const rows = [];
-  for (const c of db.prepare(`SELECT name, email, contact_name FROM companies ${where ? where + " AND email <> ''" : "WHERE email <> ''"} ORDER BY name`).all(...params)) {
-    const e = normalizeEmail(c.email);
-    if (!e || seen.has(e)) continue;
-    seen.add(e);
-    rows.push({ name: c.name, email: e, contact_name: c.contact_name || '' });
+  let companies = 0;
+  for (const c of db.prepare(`SELECT name, email, contact_name, note FROM companies ${where ? where + " AND email <> ''" : "WHERE email <> ''"} ORDER BY name`).all(...params)) {
+    let any = false;
+    for (const e of companyEmails(c)) {            // 쉼표로 함께 적힌 추가 이메일도 한 줄씩
+      if (seen.has(e)) continue;
+      seen.add(e); any = true;
+      rows.push({ name: c.name, email: e, contact_name: c.contact_name || '' });
+    }
+    if (any) companies++;
   }
   const withEmail = db.prepare(`SELECT COUNT(*) AS n FROM companies ${where ? where + " AND email <> ''" : "WHERE email <> ''"}`).get(...params).n;
-  res.json({ industry, total, withEmail, noEmail: total - withEmail, rows });
+  res.json({ industry, total, withEmail, noEmail: total - withEmail, companies, rows });
 });
 
 router.post('/mail/preview', (req, res) => {
@@ -374,6 +384,15 @@ router.post('/mail/send', wrap(async (req, res) => {
   }
   const attachFile = !!b.attachFile && !!document;
   if (attachFile) { const problem = mailer.attachProblem(document); if (problem) return res.status(400).json({ error: problem }); }
+  // 예약 발송: 'YYYY-MM-DDTHH:mm' (한국 시간). 비우면 바로 보낸다
+  let scheduleAt = null;
+  if (b.scheduleAt) {
+    const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/.exec(String(b.scheduleAt));
+    if (!m) return res.status(400).json({ error: '예약 시각 형식이 잘못되었습니다.' });
+    scheduleAt = `${m[1]} ${m[2]}:${m[3]}:00`;
+    const now = db.prepare("SELECT datetime('now','localtime') AS t").get().t;
+    if (scheduleAt <= now) return res.status(400).json({ error: '예약 시각은 지금보다 뒤여야 합니다.' });
+  }
   const recipients = buildRecipients(b);
   if (!recipients.length) return res.status(400).json({ error: '수신 대상이 없습니다.' });
   const kind = b.kind === 'newsletter' ? 'newsletter' : 'reference';
@@ -383,8 +402,9 @@ router.post('/mail/send', wrap(async (req, res) => {
     recipients, excludeAdvertisers: !!b.excludeAdvertisers, adMark: !!b.adMark, attachFile,
   });
   if (result.total === 0) return res.status(400).json({ error: '제외 처리 후 발송 가능한 대상이 없습니다.', ...result });
-  mailer.runCampaign(result.id);
-  res.json({ ...result, quota: mailer.quotaStatus() });
+  if (scheduleAt) mailer.scheduleCampaign(result.id, scheduleAt);
+  else mailer.runCampaign(result.id);
+  res.json({ ...result, scheduleAt, quota: mailer.quotaStatus() });
 }));
 
 router.post('/mail/test', wrap(async (req, res) => {
@@ -563,36 +583,44 @@ router.get('/advertisers', (req, res) => {
 router.post('/advertisers', (req, res) => {
   const b = req.body || {};
   if (!b.name) return res.status(400).json({ error: '업체명은 필수입니다.' });
-  const r = db.prepare('INSERT INTO advertisers(name, website, email, industry, note) VALUES (?, ?, ?, ?, ?)').run(b.name, b.website || '', normalizeEmail(b.email), b.industry || '', b.note || '');
+  const r = db.prepare('INSERT INTO advertisers(name, website, email, industry, note) VALUES (?, ?, ?, ?, ?)').run(b.name, b.website || '', splitEmails(b.email).join(', '), b.industry || '', b.note || '');
   res.json({ id: Number(r.lastInsertRowid) });
 });
 router.put('/advertisers/:id', (req, res) => {
   const b = req.body || {};
-  db.prepare('UPDATE advertisers SET name=?, website=?, email=?, industry=?, note=? WHERE id=?').run(b.name || '', b.website || '', normalizeEmail(b.email), b.industry || '', b.note || '', req.params.id);
+  db.prepare('UPDATE advertisers SET name=?, website=?, email=?, industry=?, note=? WHERE id=?').run(b.name || '', b.website || '', splitEmails(b.email).join(', '), b.industry || '', b.note || '', req.params.id);
   res.json({ ok: true });
 });
 router.delete('/advertisers/:id', (req, res) => { db.prepare('DELETE FROM advertisers WHERE id = ?').run(req.params.id); res.json({ ok: true }); });
+// 같은 이름이 이미 있으면 새로 넣지 않고, 시트에 있는 이메일 중 빠진 것만 그 업체에 덧붙인다
 function importAdvertiserRows(items) {
-  const exists = db.prepare("SELECT id FROM advertisers WHERE lower(replace(name,' ','')) = ?");
+  const exists = db.prepare("SELECT id, email FROM advertisers WHERE lower(replace(name,' ','')) = ?");
   const insert = db.prepare('INSERT INTO advertisers(name, website, email, industry, note) VALUES (?, ?, ?, ?, ?)');
-  let added = 0;
+  const setEmail = db.prepare('UPDATE advertisers SET email = ? WHERE id = ?');
+  let added = 0, updated = 0;
   db.prepare('BEGIN').run();
   try {
     for (const it of items) {
       const name = (it.name || '').trim(); if (!name) continue;
-      if (exists.get(name.replace(/\s+/g, '').toLowerCase())) continue;
-      insert.run(name, (it.website || '').trim(), normalizeEmail(it.email), it.industry || '', it.note || '');
+      const emails = splitEmails(it.email);
+      const old = exists.get(name.replace(/\s+/g, '').toLowerCase());
+      if (old) {
+        const merged = Array.from(new Set([...splitEmails(old.email), ...emails]));
+        if (merged.length > splitEmails(old.email).length) { setEmail.run(merged.join(', '), old.id); updated++; }
+        continue;
+      }
+      insert.run(name, (it.website || '').trim(), emails.join(', '), it.industry || '', it.note || '');
       added++;
     }
     db.prepare('COMMIT').run();
   } catch (e) { db.prepare('ROLLBACK').run(); throw e; }
-  return added;
+  return { added, updated };
 }
 router.post('/advertisers/import', memUpload.single('file'), wrap(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: '파일을 첨부해 주세요.' });
   const rows = parseWorkbook(req.file.buffer);
-  const added = importAdvertiserRows(rows);
-  res.json({ parsed: rows.length, added });
+  const { added, updated } = importAdvertiserRows(rows);
+  res.json({ parsed: rows.length, added, updated });
 }));
 router.post('/advertisers/sync-sheet', wrap(async (req, res) => {
   const url = req.body.url || getConfig('ADVERTISER_SHEET_CSV');
@@ -606,11 +634,11 @@ router.post('/advertisers/sync-sheet', wrap(async (req, res) => {
     const name = cells[1] || cells[0];
     if (!name || /업체명/.test(name)) continue;
     const website = cells.find((c, i) => i > 0 && /\.[a-z]{2,}/i.test(c) && !c.includes('@') && c !== name) || '';
-    const email = splitEmails(cells.join(' '))[0] || '';
+    const email = splitEmails(cells.join(' ')).join(', ');          // 한 칸에 쉼표로 여러 개면 모두 저장한다
     items.push({ name, website, email });
   }
-  const added = importAdvertiserRows(items);
-  res.json({ fetched: items.length, added });
+  const { added, updated } = importAdvertiserRows(items);
+  res.json({ fetched: items.length, added, updated });
 }));
 
 // ---------- 관리: 고객 문의/진단 신청 ----------

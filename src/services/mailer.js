@@ -86,7 +86,7 @@ function pacedNumbers() {
   return {
     minDelaySec,
     maxDelaySec: Math.max(minDelaySec, numCfg('GMAIL_MAX_DELAY_SEC', 60, 0, 3600)),
-    dailyLimit: Math.floor(numCfg('GMAIL_DAILY_LIMIT', 200, 1, 2000)),      // 일반 Gmail 계정 상한은 하루 약 500통
+    dailyLimit: Math.floor(numCfg('GMAIL_DAILY_LIMIT', 450, 1, 2000)),      // 하루 발송 상한. 무료 Gmail은 24시간 약 500통에서 막히므로 여유를 둔다
   };
 }
 
@@ -94,6 +94,8 @@ function pacedNumbers() {
 // Gmail 스팸 방지 발송 도우미
 // ---------------------------------------------------------------------------
 // 오늘(서버 시간 = 한국 시간) Gmail로 보낸 통수
+let gmailInflight = 0;                                     // 지금 중계로 보내는 중인 통수 (아직 sent로 기록 전)
+const gmailRoom = (SMTP) => (SMTP.provider === 'gmail' ? SMTP.dailyLimit - gmailSentToday() - gmailInflight : Infinity);
 const gmailSentToday = () => db.prepare("SELECT COUNT(*) AS n FROM sends WHERE status = 'sent' AND provider = 'gmail' AND sent_at >= date('now','localtime')").get().n;
 // 여러 캠페인이 동시에 돌아도 전체로 한 번에 한 통만, 정해진 간격으로 나가게 한 줄로 세운다
 let pacedLock = Promise.resolve();
@@ -450,6 +452,11 @@ function scheduleSends(list, when) {
   if (!list.length) return;
   tx(() => { const up = db.prepare("UPDATE sends SET status = 'scheduled', scheduled_at = ?, error = '' WHERE id = ?"); for (const s of list) up.run(when, s.id); });
 }
+// 예약 발송: 캠페인의 대기 건 전부를 지정 시각으로 미룬다 (시각이 되면 스케줄러가 보낸다)
+function scheduleCampaign(cid, when) {
+  scheduleSends(db.prepare("SELECT id FROM sends WHERE campaign_id = ? AND status = 'queued'").all(cid), when);
+  finishCampaign(cid);
+}
 function markFailed(cid, list, reason) {
   tx(() => { for (const s of list) db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(String(reason).slice(0, 500), s.id); db.prepare('UPDATE campaigns SET failed = failed + ? WHERE id = ?').run(list.length, cid); });
 }
@@ -654,7 +661,7 @@ async function runSmtpCampaign(cid, camp, doc) {
   const deferRest = () => {
     const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
     scheduleSends(rest, P.nextScheduleTime());
-    console.warn(`[mailer] Gmail 하루 발송 한도 초과 → ${rest.length}건 다음 날 예약`);
+    console.warn(`[mailer] Gmail 하루 발송 상한 도달 → ${rest.length}건 다음 날 예약`);
   };
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
   const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
@@ -730,53 +737,64 @@ async function runSmtpCampaign(cid, camp, doc) {
     // 묶음 크기: 중계 요청 하나가 시간 제한 안에 끝나게 잡는다 (첨부가 크면 묶음도 작아진다)
     const chunkSize = Math.max(1, Math.min(20, Math.ceil(queue.length / lanes), Math.floor(150000 / perMailMs)));
     let cooldownUntil = 0, stalls = 0;
+    // 하루 상한(GMAIL_DAILY_LIMIT)까지만 보내고 넘는 분량은 다음 날 MAIL_SCHEDULE_HOUR시로 넘긴다 — 여러 캠페인이 동시에 돌아도 합쳐서 센다
     async function worker() {
       while (!aborted && !limited) {
         if (cooldownUntil > Date.now()) await sleep(cooldownUntil - Date.now());
         if (!pending.length || limited) return;
-        const chunk = pending.splice(0, chunkSize);
-        const mails = chunk.map((s) => buildMail(s, placeholder));
-        const messages = [];
-        for (const mail of mails) {
-          const info = await mimeBuilder.sendMail(mail);
-          let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
-          if (!raw.endsWith('\r\n')) raw += '\r\n';
-          const at = placeholderB64 ? raw.indexOf(placeholderB64) : -1;
-          if (at >= 0) messages.push({ to: mail.to, pre: raw.slice(0, at), post: raw.slice(at + placeholderB64.length), shared: true });
-          else messages.push({ to: mail.to, pre: raw, post: '', shared: false });
-        }
-        tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
-        let res;
-        try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null, batchTimeoutMs(messages.length)); }
-        catch (e) {
-          if (isDailyLimit(e)) { limited = true; return; }
-          const reason = explainSmtpError(e);
-          if (isFatal(e, reason)) { stop(reason); return; }
-          const tries = Math.max(...chunk.map((s) => attempts.get(s.id) || 0)) + 1;
-          if (tries < 3) { chunk.forEach((s) => attempts.set(s.id, tries)); pending.push(...chunk); cooldownUntil = Date.now() + 2000 * tries; continue; }
-          markFailed(cid, chunk, reason); continue;
-        }
-        const results = Array.isArray(res.results) ? res.results : [];
-        let sent = 0, failed = 0; const requeue = []; let fatal = null;
-        tx(() => {
-          results.forEach((r, i) => {
-            const s = chunk[i]; if (!s) return;
-            if (r.ok) { db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id); sent++; return; }
-            if (isDailyLimit({ message: r.error })) { limited = true; return; }      // 대기(queued)로 남겨 두었다가 다음 날 예약
-            const n = (attempts.get(s.id) || 0) + 1; attempts.set(s.id, n);
-            if (r.temp && n < 3) { requeue.push(s); return; }
-            const reason = explainSmtpError({ message: r.error, responseCode: r.code || undefined, relay: r.stage || 'http' });
-            db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id); failed++;
-            if (isFatal({ relay: r.stage }, reason) && !fatal) fatal = reason;
-          });
-          if (sent || failed) db.prepare('UPDATE campaigns SET sent = sent + ?, failed = failed + ? WHERE id = ?').run(sent, failed, cid);
-        });
-        if (limited) return;
-        const unsent = chunk.slice(results.length);
-        if (requeue.length || unsent.length) { pending.push(...requeue, ...unsent); if (requeue.length) cooldownUntil = Date.now() + 4000; }
-        if (fatal) { stop(fatal); return; }
-        if (!results.length) { if (++stalls >= 4) { stop('중계 서버가 메일을 처리하지 못했습니다. 잠시 뒤 재시도 해주세요.'); return; } cooldownUntil = Date.now() + 2000; } else stalls = 0;
+        const room = gmailRoom(SMTP);
+        if (room <= 0) { limited = true; return; }
+        const chunk = pending.splice(0, Math.min(chunkSize, room));
+        gmailInflight += chunk.length;
+        let quit;
+        try { quit = await sendChunk(chunk); } finally { gmailInflight -= chunk.length; }
+        if (quit) return;
       }
+    }
+    // 묶음 하나를 보낸다. true를 돌려주면 이 줄(lane)은 멈춘다
+    async function sendChunk(chunk) {
+      const mails = chunk.map((s) => buildMail(s, placeholder));
+      const messages = [];
+      for (const mail of mails) {
+        const info = await mimeBuilder.sendMail(mail);
+        let raw = info.message.toString('latin1').replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
+        if (!raw.endsWith('\r\n')) raw += '\r\n';
+        const at = placeholderB64 ? raw.indexOf(placeholderB64) : -1;
+        if (at >= 0) messages.push({ to: mail.to, pre: raw.slice(0, at), post: raw.slice(at + placeholderB64.length), shared: true });
+        else messages.push({ to: mail.to, pre: raw, post: '', shared: false });
+      }
+      tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
+      let res;
+      try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null, batchTimeoutMs(messages.length)); }
+      catch (e) {
+        if (isDailyLimit(e)) { limited = true; return true; }
+        const reason = explainSmtpError(e);
+        if (isFatal(e, reason)) { stop(reason); return true; }
+        const tries = Math.max(...chunk.map((s) => attempts.get(s.id) || 0)) + 1;
+        if (tries < 3) { chunk.forEach((s) => attempts.set(s.id, tries)); pending.push(...chunk); cooldownUntil = Date.now() + 2000 * tries; return false; }
+        markFailed(cid, chunk, reason); return false;
+      }
+      const results = Array.isArray(res.results) ? res.results : [];
+      let sent = 0, failed = 0; const requeue = []; let fatal = null;
+      tx(() => {
+        results.forEach((r, i) => {
+          const s = chunk[i]; if (!s) return;
+          if (r.ok) { db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id); sent++; return; }
+          if (isDailyLimit({ message: r.error })) { limited = true; return; }      // 대기(queued)로 남겨 두었다가 다음 날 예약
+          const n = (attempts.get(s.id) || 0) + 1; attempts.set(s.id, n);
+          if (r.temp && n < 3) { requeue.push(s); return; }
+          const reason = explainSmtpError({ message: r.error, responseCode: r.code || undefined, relay: r.stage || 'http' });
+          db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id); failed++;
+          if (isFatal({ relay: r.stage }, reason) && !fatal) fatal = reason;
+        });
+        if (sent || failed) db.prepare('UPDATE campaigns SET sent = sent + ?, failed = failed + ? WHERE id = ?').run(sent, failed, cid);
+      });
+      if (limited) return true;
+      const unsent = chunk.slice(results.length);
+      if (requeue.length || unsent.length) { pending.push(...requeue, ...unsent); if (requeue.length) cooldownUntil = Date.now() + 4000; }
+      if (fatal) { stop(fatal); return true; }
+      if (!results.length) { if (++stalls >= 4) { stop('중계 서버가 메일을 처리하지 못했습니다. 잠시 뒤 재시도 해주세요.'); return true; } cooldownUntil = Date.now() + 2000; } else stalls = 0;
+      return false;
     }
     await Promise.all(Array.from({ length: lanes }, worker));
   } else {
@@ -784,6 +802,7 @@ async function runSmtpCampaign(cid, camp, doc) {
     let next = 0;
     async function lane() {
       while (!aborted && !limited) {
+        if (gmailRoom(SMTP) <= 0) { limited = true; return; }
         const s = queue[next++]; if (!s) return;
         const mail = buildMail(s);
         db.prepare("UPDATE sends SET message_id = ?, provider = ? WHERE id = ?").run(mail.messageId, SMTP.provider, s.id);
@@ -873,5 +892,5 @@ module.exports = {
   mailProvider, mailConfig, smtpConfig, mailStatus, smtpStatus, publicUrl,
   createCampaign, runCampaign, startScheduler, sendTestMail, verifySmtp, verifyProvider,
   applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError, attachProblem, ATTACH_MAX_BYTES,
-  quotaStatus: P.quotaStatus, gmailSentToday,
+  quotaStatus: P.quotaStatus, gmailSentToday, scheduleCampaign, nextScheduleTime: P.nextScheduleTime,
 };

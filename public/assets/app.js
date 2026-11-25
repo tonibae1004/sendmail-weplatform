@@ -403,7 +403,7 @@
     const isApi = META.smtp.provider === 'api';
     const quota = isApi ? await api('/mail/quota').catch(() => META.smtp.quota) : null;
     const providerLine = () => {
-      if (!isApi) return `발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''})${META.smtp.mode === 'relay' ? ' · 중계 서버 경유' : ''}`;
+      if (!isApi) return `발송 계정: ${esc(META.smtp.user || '-')} (${esc(META.smtp.host || '')}:${META.smtp.port || ''})${META.smtp.mode === 'relay' ? ' · 중계 서버 경유' : ''}${META.smtp.dailyLimit ? ` · 하루 ${fmt(META.smtp.dailyLimit)}통까지, 넘는 분량은 다음 날 오전 9시에 이어서 발송` : ''}`;
       if (!quota) return '발송: Brevo + Resend API';
       const part = (name, p) => p && p.configured ? `${name} ${fmt(p.used)}/${fmt(p.limit)}` : `${name} 미설정`;
       return `발송: <b>${esc(META.smtp.fromName || '위플랫폼')} &lt;${esc(META.smtp.from || '')}&gt;</b> · 오늘 ${part('Brevo', quota.brevo)} · ${part('Resend', quota.resend)} · 남은 한도 <b>${fmt(quota.remaining)}</b>건${quota.scheduled ? ` · 예약 대기 ${fmt(quota.scheduled)}건` : ''}${quota.dryRun ? ' · <b style="color:var(--warn,#c47a00)">모의 발송 모드</b>' : ''} — 한도를 넘는 분량은 다음 날 ${quota.startHour}시에 자동 발송`;
@@ -456,8 +456,11 @@
               <input class="input" style="width:230px" id="mTestTo" placeholder="테스트 수신 주소">
               <button class="btn" id="mTest">테스트 발송</button>
               <span style="flex:1"></span>
+              <label class="check" title="정한 시각에 자동으로 발송합니다"><input type="checkbox" id="mSchedOn"> 예약 발송</label>
+              <input class="input" type="datetime-local" id="mSchedAt" style="width:200px" hidden>
               <button class="btn btn-accent" id="mSend">대량 발송 시작</button>
             </div>
+            <span class="help" id="mSchedHelp" hidden></span>
             <div class="small muted mt inline">${providerLine()} <button class="btn btn-xs" id="mVerify">발송 연결 테스트</button><span id="mVerifyMsg"></span></div>
           </div>
         </div>
@@ -497,7 +500,7 @@
         manual.value = autoText;
         countManual();
         info.innerHTML = d.rows.length
-          ? `<b>${esc(ind)}</b> 업종 등록 업체 ${fmt(d.total)}건 중 이메일이 있는 <b>${fmt(d.rows.length)}건</b>을 불러왔습니다.${d.noEmail ? ` 이메일이 없는 ${fmt(d.noEmail)}건은 빠졌습니다.` : ''} 영업정지 · 기광고주는 발송 시 자동 제외됩니다.`
+          ? `<b>${esc(ind)}</b> 업종 등록 업체 ${fmt(d.total)}건 중 이메일이 있는 <b>${fmt(d.companies || d.rows.length)}곳의 주소 ${fmt(d.rows.length)}개</b>를 불러왔습니다 (한 업체에 쉼표로 적힌 주소는 모두 포함).${d.noEmail ? ` 이메일이 없는 ${fmt(d.noEmail)}건은 빠졌습니다.` : ''} 영업정지 · 기광고주는 발송 시 자동 제외됩니다.`
           : `<b>${esc(ind)}</b> 업종으로 등록된 이메일이 없습니다${d.total ? ` (업체 ${fmt(d.total)}건은 이메일 없음)` : ''}. <a href="#/manage/customers">관리 › 업종별 고객 등록</a>에서 업체 DB를 올리면 여기에 자동으로 채워집니다.`;
       } catch (e) { toast(e.message, 'bad'); }
     };
@@ -525,7 +528,22 @@
       excludeAdvertisers: !isNews && $('#mExAdv', container).checked, manual: $('#mManual', container).value,
       adMark: !!($('#mAdMark', container) && $('#mAdMark', container).checked),
       senderName: $('#mSender', container).value, senderEmail: $('#mReply', container).value.trim(), subject: $('#mSubject', container).value, body: $('#mBodyText', container).value,
+      scheduleAt: $('#mSchedOn', container).checked ? $('#mSchedAt', container).value : '',
     });
+    // 예약 발송: 기본은 다음 오전 9시 (지금이 9시 전이면 오늘 9시, 지나면 내일 9시)
+    const schedOn = $('#mSchedOn', container), schedAt = $('#mSchedAt', container), schedHelp = $('#mSchedHelp', container);
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const localInput = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    const next9 = () => { const d = new Date(); if (d.getHours() >= 9) d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); return d; };
+    const syncSched = () => {
+      const on = schedOn.checked;
+      schedAt.hidden = !on; schedHelp.hidden = !on;
+      if (on && !schedAt.value) schedAt.value = localInput(next9());
+      schedAt.min = localInput(new Date());
+      $('#mSend', container).textContent = on ? '예약 발송 등록' : '대량 발송 시작';
+      schedHelp.textContent = on ? '정한 시각이 되면 자동으로 발송합니다. 하루 발송 상한을 넘는 분량은 다음 날 오전 9시에 이어서 나가고, 다 나갈 때까지 매일 반복됩니다. 예약은 발송내역에서 확인할 수 있습니다.' : '';
+    };
+    schedOn.onchange = syncSched;
     const preview = async () => {
       const p = payload();
       $('#mPreviewMsg', container).textContent = '집계 중…';
@@ -557,12 +575,24 @@
       if (!p.subject.trim()) return toast('제목을 입력해 주세요.', 'bad');
       const r = await preview(); if (!r) return;
       if (!r.ok) return toast('발송 가능한 대상이 없습니다.', 'bad');
-      const qn = isApi ? await api('/mail/quota').catch(() => null) : null;
-      const over = qn && qn.limit ? Math.max(0, r.ok - qn.remaining) : 0;
+      if (p.scheduleAt && new Date(p.scheduleAt) <= new Date()) return toast('예약 시각은 지금보다 뒤로 정해 주세요.', 'bad');
+      const qn = await api('/mail/quota').catch(() => null);
+      const over = isApi && qn && qn.limit ? Math.max(0, r.ok - qn.remaining) : 0;
+      const gm = !isApi && qn && qn.gmail ? qn.gmail : null;
+      // Gmail: 하루 상한을 넘는 분량은 다음 날 9시로 (예약 발송이면 그날 보낸 양을 알 수 없으니 상한만 안내)
+      const gRoom = gm ? Math.max(0, gm.limit - (p.scheduleAt ? 0 : gm.sentToday)) : Infinity;
+      const gOver = gm ? Math.max(0, r.ok - gRoom) : 0;
+      const when = p.scheduleAt ? p.scheduleAt.replace('T', ' ') : '';
       const sw = spamWords();
-      if (!(await confirmBox(`${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)${sw.length ? ` — 스팸 필터가 자주 걸러내는 표현(${sw.join(', ')})이 있습니다.` : ''}${over ? ` — 오늘 남은 한도가 ${fmt(qn.remaining)}건이라 ${fmt(over)}건은 다음 날 ${qn.startHour}시에 자동 발송됩니다.` : ''}`))) return;
+      const lines = [
+        p.scheduleAt ? `${fmt(r.ok)}건을 ${when}에 발송하도록 예약합니다. (제외 ${fmt(r.excluded)}건)` : `${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)`,
+        sw.length ? `스팸 필터가 자주 걸러내는 표현(${sw.join(', ')})이 있습니다.` : '',
+        over ? `오늘 남은 한도가 ${fmt(qn.remaining)}건이라 ${fmt(over)}건은 다음 날 ${qn.startHour}시에 자동 발송됩니다.` : '',
+        gOver ? `Gmail 하루 상한 ${fmt(gm.limit)}통${p.scheduleAt ? '' : `(오늘 ${fmt(gm.sentToday)}통 보냄)`}을 넘는 ${fmt(gOver)}건은 다음 날부터 매일 오전 9시에 이어서 발송됩니다.` : '',
+      ].filter(Boolean);
+      if (!(await confirmBox(lines.join('\n')))) return;
       $('#mSend', container).disabled = true;
-      try { const res = await api('/mail/send', { method: 'POST', body: p }); toast(`발송을 시작했습니다. (${fmt(res.total)}건${over ? ` · ${fmt(Math.min(over, res.total))}건은 다음 날 예약` : ''})`, 'ok'); location.hash = '#/mail/history'; }
+      try { const res = await api('/mail/send', { method: 'POST', body: p }); toast(res.scheduleAt ? `${fmt(res.total)}건을 ${dt(res.scheduleAt)}에 발송하도록 예약했습니다.` : `발송을 시작했습니다. (${fmt(res.total)}건${over || gOver ? ` · ${fmt(Math.min(over || gOver, res.total))}건은 다음 날 예약` : ''})`, 'ok'); location.hash = '#/mail/history'; }
       catch (e) { toast(e.message, 'bad'); $('#mSend', container).disabled = false; }
     };
   }
@@ -748,8 +778,8 @@
         </div>`;
       $('#af', container).onsubmit = async (e) => { e.preventDefault(); try { await api('/advertisers', { method: 'POST', body: Object.fromEntries(new FormData(e.target).entries()) }); toast('추가했습니다.', 'ok'); draw(); } catch (err) { toast(err.message, 'bad'); } };
       let file = null; fileDrop($('#dzAdv', container), f => { file = f; $('#aUpload', container).disabled = false; });
-      $('#aUpload', container).onclick = async () => { const fd = new FormData(); fd.append('file', file); try { const r = await api('/advertisers/import', { method: 'POST', body: fd }); toast(`${r.added}건 추가`, 'ok'); draw(); } catch (e) { toast(e.message, 'bad'); } };
-      $('#aSync', container).onclick = async () => { $('#aSyncMsg', container).textContent = '가져오는 중…'; try { const r = await api('/advertisers/sync-sheet', { method: 'POST', body: {} }); $('#aSyncMsg', container).textContent = `시트 ${fmt(r.fetched)}행 → 신규 ${fmt(r.added)}건`; draw(); } catch (e) { $('#aSyncMsg', container).textContent = e.message; } };
+      $('#aUpload', container).onclick = async () => { const fd = new FormData(); fd.append('file', file); try { const r = await api('/advertisers/import', { method: 'POST', body: fd }); toast(`${r.added}건 추가${r.updated ? ` · 기존 ${r.updated}건에 이메일 추가` : ''}`, 'ok'); draw(); } catch (e) { toast(e.message, 'bad'); } };
+      $('#aSync', container).onclick = async () => { $('#aSyncMsg', container).textContent = '가져오는 중…'; try { const r = await api('/advertisers/sync-sheet', { method: 'POST', body: {} }); $('#aSyncMsg', container).textContent = `시트 ${fmt(r.fetched)}행 → 신규 ${fmt(r.added)}건${r.updated ? ` · 기존 ${fmt(r.updated)}건에 이메일 추가` : ''}`; draw(); } catch (e) { $('#aSyncMsg', container).textContent = e.message; } };
       $('#asearch', container).onclick = () => { q = $('#aq', container).value; draw(); };
       $('#aq', container).onkeydown = e => { if (e.key === 'Enter') $('#asearch', container).click(); };
       $$('[data-del]', container).forEach(b => b.onclick = async () => { if (!(await confirmBox('제거할까요?'))) return; await api('/advertisers/' + b.dataset.del, { method: 'DELETE' }); draw(); });
