@@ -28,3 +28,7 @@ enabled = true
 [[kv_namespaces]]
 binding = "ATTACH"
 id = "f58648699ef1455592c42202a749f60a"
+
+# 예약 발송 깨우기: 5분마다 다음 예약 시각을 확인해, 시각이 되면 잠든 사이트(Render 무료)를 깨운다
+[triggers]
+crons = ["*/5 * * * *"]

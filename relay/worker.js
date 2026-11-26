@@ -447,6 +447,7 @@ async function ensureStore(env) {
   await env.STORE.batch([
     env.STORE.prepare('CREATE TABLE IF NOT EXISTS objects (key TEXT PRIMARY KEY, version TEXT NOT NULL, chunks INTEGER NOT NULL, size INTEGER NOT NULL, meta TEXT, updated_at TEXT NOT NULL)'),
     env.STORE.prepare('CREATE TABLE IF NOT EXISTS chunks (key TEXT NOT NULL, version TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (key, version, seq))'),
+    env.STORE.prepare('CREATE TABLE IF NOT EXISTS wake (id INTEGER PRIMARY KEY CHECK (id = 1), url TEXT NOT NULL, at INTEGER NOT NULL, updated_at TEXT NOT NULL)'),
   ]);
   storeReady = true;
 }
@@ -511,17 +512,53 @@ async function handleStore(request, env, url) {
   return json({ ok: false, error: 'not found' }, 404);
 }
 
+// ---------------------------------------------------------------------------
+// 예약 발송 깨우기 — Render 무료 서버는 15분 동안 접속이 없으면 잠들어, 예약 시각이 돼도 스스로 발송하지 못한다.
+//   POST /wake/set  {at, url} : 사이트가 다음 예약 시각(epoch ms, 0 = 없음)과 자기 주소를 알려 준다
+//   cron(5분마다)             : 예약 시각 4분 전부터 6시간 뒤까지 사이트의 /healthz를 불러 깨운다
+//                               (깨어난 사이트가 예약을 보내고 다음 시각을 다시 알려 주면 멈춘다)
+// ---------------------------------------------------------------------------
+const WAKE_BEFORE_MS = 4 * 60 * 1000;
+const WAKE_UNTIL_MS = 6 * 3600 * 1000;
+
+async function handleWakeSet(request, env) {
+  if (!env.STORE) throw new SmtpError('request', '보관소(D1)가 연결되지 않았습니다.');
+  await ensureStore(env);
+  let b;
+  try { b = await request.json(); } catch { throw new SmtpError('request', '요청 형식이 잘못되었습니다.'); }
+  const at = Number(b && b.at) || 0;
+  const url = String((b && b.url) || '').replace(/\/+$/, '');
+  if (!/^https:\/\/[a-z0-9.-]+$/i.test(url)) throw new SmtpError('request', '사이트 주소는 https://호스트 형식이어야 합니다.');
+  await env.STORE.prepare('INSERT INTO wake(id, url, at, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET url = excluded.url, at = excluded.at, updated_at = excluded.updated_at')
+    .bind(url, at, new Date().toISOString()).run();
+  return json({ ok: true, at, url });
+}
+
+async function wakeTick(env) {
+  if (!env.STORE) return;
+  await ensureStore(env);
+  const row = await env.STORE.prepare('SELECT url, at FROM wake WHERE id = 1').first();
+  if (!row || !row.at) return;
+  const now = Date.now();
+  if (now < row.at - WAKE_BEFORE_MS || now > row.at + WAKE_UNTIL_MS) return;
+  try { await fetch(row.url + '/healthz', { signal: AbortSignal.timeout(60000) }); } catch { /* 다음 cron에 다시 */ }
+}
+
 const ROUTES = {
   '/verify': (request, env) => handleVerify(request, env),
   '/send': (request, env) => handleSend(request, env),
   '/sendbatch': (request, env) => handleSendBatch(request, env),
   '/attach/put': (request, env) => handleAttachPut(request, env),
+  '/wake/set': (request, env) => handleWakeSet(request, env),
   '/pop3/verify': (request, env) => handlePop3(request, env, 'verify'),
   '/pop3/uidl': (request, env) => handlePop3(request, env, 'uidl'),
   '/pop3/top': (request, env) => handlePop3(request, env, 'top'),
 };
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(wakeTick(env));
+  },
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/') return json({ ok: true, service: 'weplatform-mail-relay' });

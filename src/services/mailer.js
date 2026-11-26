@@ -342,6 +342,7 @@ const setCampaignError = (cid, msg) => db.prepare("UPDATE campaigns SET status =
 async function runCampaign(cid) {
   if (running.has(cid)) return;
   running.add(cid);
+  startKeepAlive();                               // Render 무료 서버가 발송 도중 잠들지 않게 (9분마다 자기 주소 호출)
   try {
     const camp = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(cid);
     if (!camp) return;
@@ -356,7 +357,7 @@ async function runCampaign(cid) {
   } catch (e) {
     console.error('[mailer] 발송 중 예기치 못한 오류:', e);
     try { setCampaignError(cid, '발송 중 오류: ' + ((e && e.message) || e)); } catch { /* noop */ }
-  } finally { running.delete(cid); }
+  } finally { running.delete(cid); stopKeepAlive(); }
 }
 
 // 캠페인 마무리: 예약 건이 남았으면 scheduled, 아니면 done
@@ -493,6 +494,21 @@ function cleanPendingBodies() {
   if (n) console.warn(`[mailer] 발송 전 캠페인 ${n}건의 본문에서 무료·무상 문구를 바꿈`);
 }
 
+// 다음 예약 시각을 중계 Worker에 알려 둔다 → Worker cron이 그 시각에 잠든 서버를 깨운다 (바뀌었을 때만 보낸다)
+let wakePublished = null;
+async function publishWake() {
+  const site = String(process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  const SMTP = smtpConfig();
+  if (!site || !SMTP.relayUrl || !SMTP.relaySecret) return null;               // 로컬 개발 등
+  const next = db.prepare("SELECT MIN(scheduled_at) AS t FROM sends WHERE status = 'scheduled'").get().t;
+  const at = next ? Date.parse(String(next).replace(' ', 'T')) || 0 : 0;        // 서버 TZ = Asia/Seoul
+  const key = at + '|' + site;
+  if (key === wakePublished) return at;
+  await relaySender(SMTP).setWake(at, site);
+  wakePublished = key;
+  return at;
+}
+
 // 예약 건 실행: 1분마다 시각이 된 예약 건을 대기로 돌리고 캠페인을 다시 돈다
 function startScheduler() {
   try { repairDailyLimitFailures(); } catch (e) { console.error('[mailer] 한도 실패 건 복구 오류:', e.message); }
@@ -508,6 +524,7 @@ function startScheduler() {
       const cut = db.prepare("SELECT id FROM campaigns WHERE status = 'sending' AND EXISTS (SELECT 1 FROM sends WHERE sends.campaign_id = campaigns.id AND sends.status = 'queued')").all();
       for (const c of cut) if (!running.has(c.id)) runCampaign(c.id);
     } catch (e) { console.error('[mailer] 예약 발송 확인 오류:', e.message); }
+    publishWake().catch((e) => console.warn('[mailer] 예약 깨우기 등록 실패:', e.message));
     const t = setTimeout(tick, 60 * 1000); if (t.unref) t.unref();
   };
   const first = setTimeout(tick, 15 * 1000); if (first.unref) first.unref();
@@ -588,6 +605,7 @@ function relaySender(SMTP) {
       return call('/sendbatch', headers, shared ? [head, meta, shared] : [head, meta], timeoutMs);
     },
     // 공통 첨부를 Worker KV에 올린다 (30일 보관). 예전 Worker면 404로 실패 → 호출한 쪽이 예전 방식(묶음마다 첨부)으로 보낸다
+    setWake: (at, url) => callOnce('/wake/set', { 'Content-Type': 'application/json' }, Buffer.from(JSON.stringify({ at, url })), 30000),
     putAttachment: (key, bytes) => callOnce('/attach/put?key=' + encodeURIComponent(key), { 'Content-Type': 'application/octet-stream' }, bytes, 180000),
     close() {},
   };
