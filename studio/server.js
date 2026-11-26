@@ -163,7 +163,7 @@ if (process.env.STUDIO_AUTO_SYNC !== 'false') { // 기동 5초 후 최근 90일(
 
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 const PUBLIC = new Set(['index.html', 'app.js', 'data.js', 'style.css']); // 서버 소스·데이터는 절대 노출하지 않음
-app.get(['/', '/:f'], (req, res, next) => { const f = req.params.f || 'index.html'; if (!PUBLIC.has(f)) return next(); res.set('Cache-Control', 'no-cache'); res.sendFile(path.join(__dirname, f)); });
+app.get(['/', '/:f'], (req, res, next) => { const f = req.params.f || 'index.html'; if (!PUBLIC.has(f)) return next(); res.set('Cache-Control', 'no-cache'); res.sendFile(path.join(__dirname, 'public', f)); });
 app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 
 app.listen(PORT, () => console.log(`[studio] http://localhost:${PORT}`));

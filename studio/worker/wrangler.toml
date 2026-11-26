@@ -1,0 +1,24 @@
+# 위플랫폼 스튜디오 (Cloudflare Workers 무료 플랜)
+# 배포:  cd studio/worker  →  npx wrangler deploy
+# 비밀값: npx wrangler secret put STUDIO_SESSION_SECRET   (필수)
+#         npx wrangler secret put STUDIO_PW_WEPLATFORM01 / STUDIO_PW_BOBW01   (선택, 없으면 내장 해시)
+#         META_ACCESS_TOKEN, NAVER_SEARCHAD_KEY / _SECRET / _CUSTOMER, GOOGLE_ADS_*, SLACK_WEBHOOK_URL (필요한 것만)
+name = "weplatform-studio"
+main = "index.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[assets]
+directory = "../public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[kv_namespaces]]
+binding = "STUDIO"
+id = "70f1a55efefb42c6a3cd9bd6133485ca"
+
+[triggers]
+crons = ["0 */6 * * *"]   # 6시간마다 최근 7일 광고 지표 갱신
+
+[observability]
+enabled = true

@@ -3,7 +3,18 @@
 평판 · 소재 제작 · 광고 데이터 통합 대시보드. 프런트(`index.html`, `app.js`, `data.js`, `style.css`)와 백엔드(`server.js`)로 구성됩니다.
 백엔드가 없으면(정적 호스팅) 프런트가 자동으로 **로컬 데모 모드**(브라우저 저장, 샘플 로그인)로 동작합니다.
 
-## 실행
+## 배포 (Cloudflare Workers · 무료)
+
+현재 운영 주소: https://weplatform-studio.tonibae1004.workers.dev
+
+```powershell
+cd studio/worker
+npx wrangler deploy
+```
+
+`studio/worker/index.js`가 /api/*를 처리하고 `studio/public`이 화면입니다. 데이터는 Workers KV, 광고 지표는 6시간마다 자동 갱신됩니다. 비밀값은 `npx wrangler secret put 이름`으로 넣습니다(필수: `STUDIO_SESSION_SECRET`). `studio/server.js`(Node)는 로컬 개발용입니다.
+
+## 실행 (로컬 Node)
 
 ```powershell
 node studio/server.js
