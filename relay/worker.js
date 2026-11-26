@@ -228,6 +228,34 @@ async function sendOne(smtp, from, m, shared) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 공통 첨부 보관 (KV) — 사이트가 첨부(MIME base64 줄)를 한 번만 올리고, /sendbatch는 X-Shared-Key로 꺼내 쓴다.
+// 예전에는 묶음마다 첨부 전체(10MB PDF ≈ 14MB)를 사이트에서 다시 올려 Render 무료 전송량(월 5GB)을 다 썼다.
+//   POST /attach/put?key=  : 본문 = 첨부 바이트 (30일 보관)
+// ---------------------------------------------------------------------------
+const ATTACH_KEY_RE = /^[a-z0-9_-]{8,100}$/i;
+let attachCache = { key: '', bytes: null };      // 같은 isolate 안에서는 KV를 다시 읽지 않는다
+
+async function handleAttachPut(request, env) {
+  if (!env.ATTACH) throw new SmtpError('request', '첨부 보관소(KV)가 연결되지 않았습니다.');
+  const key = new URL(request.url).searchParams.get('key') || '';
+  if (!ATTACH_KEY_RE.test(key)) throw new SmtpError('request', '첨부 키 형식이 잘못되었습니다.');
+  const bytes = await request.arrayBuffer();
+  if (!bytes.byteLength || bytes.byteLength > MAX_BYTES) throw new SmtpError('request', '첨부 크기가 잘못되었습니다.');
+  await env.ATTACH.put(key, bytes, { expirationTtl: 30 * 86400 });
+  attachCache = { key, bytes: new Uint8Array(bytes) };
+  return json({ ok: true, key, size: bytes.byteLength });
+}
+
+async function loadAttach(env, key) {
+  if (attachCache.key === key && attachCache.bytes) return attachCache.bytes;
+  if (!env.ATTACH || !ATTACH_KEY_RE.test(key)) throw new SmtpError('shared-missing', '첨부 보관소를 쓸 수 없습니다.');
+  const buf = await env.ATTACH.get(key, 'arrayBuffer');
+  if (!buf) throw new SmtpError('shared-missing', '보관된 첨부가 없습니다. 다시 올려 주세요.');
+  attachCache = { key, bytes: new Uint8Array(buf) };
+  return attachCache.bytes;
+}
+
 async function handleSendBatch(request, env) {
   const target = readTarget(request, env);
   const from = (request.headers.get('x-mail-from') || '').trim();
@@ -240,8 +268,10 @@ async function handleSendBatch(request, env) {
   if (metaLen < 2 || 4 + metaLen > body.length) throw new SmtpError('request', '요청 형식이 잘못되었습니다.');
   let messages;
   try { messages = JSON.parse(dec.decode(body.subarray(4, 4 + metaLen))).messages; } catch { messages = null; }
-  const shared = body.subarray(4 + metaLen);
+  let shared = body.subarray(4 + metaLen);
   if (!Array.isArray(messages) || !messages.length || messages.length > BATCH_MAX_MESSAGES) throw new SmtpError('request', '메일 목록이 비어 있거나 너무 많습니다.');
+  const sharedKey = (request.headers.get('x-shared-key') || '').trim();
+  if (!shared.length && sharedKey && messages.some((m) => m && m.shared)) shared = await loadAttach(env, sharedKey);
   for (const m of messages) {
     if (!m || !ADDR_RE.test(String(m.to)) || typeof m.pre !== 'string' || (m.post != null && typeof m.post !== 'string')) throw new SmtpError('request', '메일 항목 형식이 잘못되었습니다.');
     if (m.shared && !shared.length) throw new SmtpError('request', '공통 첨부가 전달되지 않았습니다.');
@@ -485,6 +515,7 @@ const ROUTES = {
   '/verify': (request, env) => handleVerify(request, env),
   '/send': (request, env) => handleSend(request, env),
   '/sendbatch': (request, env) => handleSendBatch(request, env),
+  '/attach/put': (request, env) => handleAttachPut(request, env),
   '/pop3/verify': (request, env) => handlePop3(request, env, 'verify'),
   '/pop3/uidl': (request, env) => handlePop3(request, env, 'uidl'),
   '/pop3/top': (request, env) => handlePop3(request, env, 'top'),

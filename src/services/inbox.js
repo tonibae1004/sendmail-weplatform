@@ -406,13 +406,11 @@ async function fetchInbox() {
   const result = { total: 0, fetched: 0, replies: 0, bounces: 0, inquiries: 0, others: 0, ignored: 0, skippedOld: 0 };
   try {
     const message = cfg.provider === 'gmail' ? await fetchGmail(cfg, result) : await fetchHiworks(cfg, result);
-    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
-    setSetting('INBOX_LAST_RESULT', message);
+    require('./persist').quiet(() => { setSetting('INBOX_LAST_CHECK', toLocal(new Date())); setSetting('INBOX_LAST_RESULT', message); });
     replySheet.flushSoon();                        // 새로 쌓인 회신 · 문의를 구글 시트로 전송 (백그라운드)
     return result;
   } catch (e) {
-    setSetting('INBOX_LAST_CHECK', toLocal(new Date()));
-    setSetting('INBOX_LAST_RESULT', '실패 · ' + e.message);
+    require('./persist').quiet(() => { setSetting('INBOX_LAST_CHECK', toLocal(new Date())); setSetting('INBOX_LAST_RESULT', '실패 · ' + e.message); });
     throw e;
   } finally {
     running = false;

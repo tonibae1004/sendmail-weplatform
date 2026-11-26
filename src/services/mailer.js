@@ -519,6 +519,7 @@ function startScheduler() {
 const RELAY_CONNECT_RETRIES = 8;
 let lastRelayCall = null;
 const lastRelay = () => lastRelayCall;
+const uploadedAttachments = new Set();             // 이 서버가 켜진 뒤 Worker KV에 올린 첨부 키
 const mimeBuilder = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows' });
 
 function relaySender(SMTP) {
@@ -577,12 +578,17 @@ function relaySender(SMTP) {
       if (!raw.endsWith('\r\n')) raw += '\r\n';
       return call('/send', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': info.envelope.from, 'X-Rcpt-To': info.envelope.to.join(',') }, Buffer.from(raw, 'latin1'));
     },
+    // shared: 공통 첨부 바이트, 또는 { key } (Worker KV에 올려 둔 첨부의 키 — 본문에 첨부를 싣지 않는다)
     async sendBatch(from, messages, shared = null, timeoutMs) {
       const meta = Buffer.from(JSON.stringify({ messages }), 'utf8');
       const head = Buffer.alloc(4); head.writeUInt32BE(meta.length);
+      const headers = { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from };
+      if (shared && shared.key) return call('/sendbatch', { ...headers, 'X-Shared-Key': shared.key }, [head, meta], timeoutMs);
       // 공통 첨부(수 MB~15MB)를 요청마다 이어 붙여 복사하지 않고 조각 그대로 보낸다 — 동시에 여러 줄이 돌 때 메모리 봉우리를 낮춘다
-      return call('/sendbatch', { 'Content-Type': 'application/octet-stream', 'X-Mail-From': from }, shared ? [head, meta, shared] : [head, meta], timeoutMs);
+      return call('/sendbatch', headers, shared ? [head, meta, shared] : [head, meta], timeoutMs);
     },
+    // 공통 첨부를 Worker KV에 올린다 (30일 보관). 예전 Worker면 404로 실패 → 호출한 쪽이 예전 방식(묶음마다 첨부)으로 보낸다
+    putAttachment: (key, bytes) => callOnce('/attach/put?key=' + encodeURIComponent(key), { 'Content-Type': 'application/octet-stream' }, bytes, 180000),
     close() {},
   };
 }
@@ -662,6 +668,29 @@ async function runSmtpCampaign(cid, camp, doc) {
   const placeholder = attachment ? crypto.randomBytes(48) : null;              // base64 64자 → 한 줄
   const placeholderB64 = placeholder ? placeholder.toString('base64') : '';
   const sharedAttachment = attachment ? base64Lines(fs.readFileSync(attachment.path)) : null;
+  // 중계 Worker에 첨부를 한 번만 올리고 묶음마다 키만 보낸다. 예전에는 묶음(2통)마다 10MB PDF의 base64(≈14MB)를
+  // Render에서 다시 올려, 한 캠페인에 수 GB씩 Render 무료 전송량(월 5GB)을 써서 서비스가 정지됐다.
+  let sharedRef = sharedAttachment;
+  if (sharedAttachment && typeof t.putAttachment === 'function') {
+    const key = 'att-' + crypto.createHash('sha256').update(sharedAttachment).digest('hex').slice(0, 40);
+    if (uploadedAttachments.has(key)) sharedRef = { key };
+    else {
+      try { await t.putAttachment(key, sharedAttachment); uploadedAttachments.add(key); sharedRef = { key }; }
+      catch (e) { console.warn('[mailer] 첨부 보관 실패 → 묶음마다 첨부를 함께 보냅니다:', e.message); }
+    }
+  }
+  // 묶음 발송: 키로 보냈는데 Worker가 첨부를 못 찾으면(보관 만료 등) 다시 올리고 한 번 더 보낸다
+  const sendWithShared = async (messages, timeoutMs) => {
+    const needs = messages.some((m) => m.shared);
+    if (!needs) return t.sendBatch(SMTP.from, messages, null, timeoutMs);
+    try { return await t.sendBatch(SMTP.from, messages, sharedRef, timeoutMs); }
+    catch (e) {
+      if (!(sharedRef && sharedRef.key && e.relay === 'shared-missing')) throw e;
+      try { await t.putAttachment(sharedRef.key, sharedAttachment); }
+      catch { uploadedAttachments.delete(sharedRef.key); sharedRef = sharedAttachment; }
+      return t.sendBatch(SMTP.from, messages, sharedRef, timeoutMs);
+    }
+  };
   // 첨부가 있으면 메일 하나에 수십 초가 걸리고(10MB ≈ 1분) 중계 Worker도 요청마다 첨부(base64)를 통째로 들고 있어야 하므로,
   // 묶음 크기와 동시 줄 수를 첨부 크기에 맞춰 줄인다 (서버 512MB · Worker 128MB 안에서 돌게).
   const perMailMs = Math.ceil(1500 + (attachment ? attachment.size / 1048576 * 6500 : 0));
@@ -692,7 +721,7 @@ async function runSmtpCampaign(cid, camp, doc) {
             if (!raw.endsWith('\r\n')) raw += '\r\n';
             const at = placeholderB64 ? raw.indexOf(placeholderB64) : -1;
             const msg = at >= 0 ? { to: mail.to, pre: raw.slice(0, at), post: raw.slice(at + placeholderB64.length), shared: true } : { to: mail.to, pre: raw, post: '', shared: false };
-            const res = await t.sendBatch(SMTP.from, [msg], msg.shared ? sharedAttachment : null, batchTimeoutMs(1));
+            const res = await sendWithShared([msg], batchTimeoutMs(1));
             const r = Array.isArray(res.results) ? res.results[0] : null;
             if (r && r.ok) return;
             const err = new Error(r ? (r.error || '발송 실패') : '중계 서버가 발송 결과를 돌려주지 않았습니다.');
@@ -777,7 +806,7 @@ async function runSmtpCampaign(cid, camp, doc) {
       }
       tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
       let res;
-      try { res = await t.sendBatch(SMTP.from, messages, messages.some((m) => m.shared) ? sharedAttachment : null, batchTimeoutMs(messages.length)); }
+      try { res = await sendWithShared(messages, batchTimeoutMs(messages.length)); }
       catch (e) {
         if (isDailyLimit(e)) { limited = true; return true; }
         const reason = explainSmtpError(e);

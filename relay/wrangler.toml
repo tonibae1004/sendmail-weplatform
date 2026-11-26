@@ -4,6 +4,7 @@ name = "weplatform-mail-relay"
 main = "worker.js"
 compatibility_date = "2025-06-01"
 workers_dev = true
+keep_vars = true          # 대시보드에서 넣은 변수는 배포 때 지우지 않는다
 
 [vars]
 # 이 Worker가 접속을 대신해 주는 발송 서버 (그 외 호스트는 거부)
@@ -22,3 +23,8 @@ database_id = "e4caa171-c16c-4e20-8914-8d2b48ece1b6"
 
 [observability]
 enabled = true
+
+# 메일 공통 첨부(PDF) 보관 (Workers KV 무료 플랜). 사이트가 첨부를 한 번만 올리고 /sendbatch가 꺼내 쓴다 (/attach/put)
+[[kv_namespaces]]
+binding = "ATTACH"
+id = "f58648699ef1455592c42202a749f60a"

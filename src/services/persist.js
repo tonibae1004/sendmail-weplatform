@@ -19,8 +19,8 @@ const { DATA_DIR, UPLOAD_DIR, DB_FILE } = require('../paths');
 const CHUNK_CHARS = 600000;        // 조각 하나의 base64 길이
 const TICK_MS = 5000;              // 변경 확인 주기
 const QUIET_MS = 8000;             // 마지막 변경 뒤 이만큼 조용하면 저장
-const MAX_WAIT_MS = 45000;         // 변경이 계속 이어져도 이 시간 안에는 저장
-const MIN_GAP_MS = 20000;          // 저장과 저장 사이 최소 간격
+const MAX_WAIT_MS = 120000;        // 변경이 계속 이어져도 이 시간 안에는 저장
+const MIN_GAP_MS = 60000;          // 저장과 저장 사이 최소 간격 (스냅샷은 DB 전체라, 자주 올리면 Render 전송량을 많이 쓴다)
 const HISTORY_DAYS = 14;           // 날짜별 사본 보관 일수
 
 const state = {
@@ -167,7 +167,15 @@ async function downloadFile(name) {
 }
 
 // ---------- 실행 중: 저장 ----------
-function changes() { return Number(dbRef.prepare('SELECT total_changes() AS n').get().n); }
+const totalChanges = () => Number(dbRef.prepare('SELECT total_changes() AS n').get().n);
+let ignoredChanges = 0;
+function changes() { return totalChanges() - ignoredChanges; }
+// 상태 표시용 값(마지막 수신 확인 시각 등)만 바꾸는 쓰기는 스냅샷을 새로 올릴 이유가 아니다 — 5분마다 DB 전체를 올리지 않게 센 수에서 뺀다
+function quiet(fn) {
+  if (!dbRef) return fn();
+  const before = totalChanges();
+  try { return fn(); } finally { ignoredChanges += totalChanges() - before; }
+}
 
 async function saveSnapshot() {
   const tmp = path.join(DATA_DIR, 'snapshot.tmp');
@@ -305,4 +313,4 @@ function status() {
   };
 }
 
-module.exports = { restoreAtBoot, start, flush, status };
+module.exports = { restoreAtBoot, start, flush, status, quiet };
