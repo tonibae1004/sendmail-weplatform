@@ -313,4 +313,4 @@ function status() {
   };
 }
 
-module.exports = { restoreAtBoot, start, flush, status, quiet };
+module.exports = { restoreAtBoot, start, flush, status, quiet, cfg, k, putObject, getObject };

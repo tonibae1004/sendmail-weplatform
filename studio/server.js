@@ -41,11 +41,17 @@ const DEFAULT_STATE = {
 const STAFF_KEYS = Object.keys(DEFAULT_STATE);
 const CLIENT_KEYS = ['lib', 'events', 'camps', 'ugc', 'noti', 'inboxState', 'kwHist']; // 고객사가 쓸 수 있는 키
 let state = (() => { try { return { ...DEFAULT_STATE, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) }; } catch { return JSON.parse(JSON.stringify(DEFAULT_STATE)); } })();
+const remote = () => global.__studioRemote && global.__studioRemote.ok ? global.__studioRemote : null;
+const rTimers = {};
+function remoteSave(name, file) { // 보관소에 5초 모아서 저장
+  const r = remote(); if (!r) return; clearTimeout(rTimers[name]);
+  rTimers[name] = setTimeout(() => { try { r.persist.putObject(r.persist.k('studio-' + name + '.json'), fs.readFileSync(file)).catch(e => console.error('[studio] 보관소 저장 실패', name, e.message)); } catch (e) { console.error(e.message); } }, 5000);
+}
 let writing = null;
 function persist() {
   clearTimeout(writing);
   writing = setTimeout(() => {
-    try { fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true }); const tmp = DATA_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(state)); fs.renameSync(tmp, DATA_FILE); } catch (e) { console.error('[studio] 저장 실패', e.message); }
+    try { fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true }); const tmp = DATA_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(state)); fs.renameSync(tmp, DATA_FILE); remoteSave('state', DATA_FILE); } catch (e) { console.error('[studio] 저장 실패', e.message); }
   }, 200);
 }
 const viewFor = (u) => u.role === 'staff' ? state : { ...state, brands: state.brands.filter(b => u.brands.includes(b.id)), adAccounts: {}, competitors: [], platforms: Object.fromEntries(Object.entries(state.platforms).filter(([k]) => u.brands.includes(k))) };
@@ -124,7 +130,7 @@ app.post('/api/generate/:kind', auth, staff, (req, res) => res.status(501).json(
 // 저장 형식: rows = [{ b:브랜드id, ch:'네이버', d:'YYYY-MM-DD', cr:소재, imp, clk, spend, conv, rev }]
 const ADS_FILE = DATA_FILE.replace(/.json$/, '') + '-ads.json';
 let ads = (() => { try { return JSON.parse(fs.readFileSync(ADS_FILE, 'utf8')); } catch { return { rows: [], status: {} }; } })();
-const saveAds = () => { try { fs.mkdirSync(path.dirname(ADS_FILE), { recursive: true }); fs.writeFileSync(ADS_FILE + '.tmp', JSON.stringify(ads)); fs.renameSync(ADS_FILE + '.tmp', ADS_FILE); } catch (e) { console.error('[studio] 광고 저장 실패', e.message); } };
+const saveAds = () => { try { fs.mkdirSync(path.dirname(ADS_FILE), { recursive: true }); fs.writeFileSync(ADS_FILE + '.tmp', JSON.stringify(ads)); fs.renameSync(ADS_FILE + '.tmp', ADS_FILE); remoteSave('ads', ADS_FILE); } catch (e) { console.error('[studio] 광고 저장 실패', e.message); } };
 const iso = d => d.toISOString().slice(0, 10);
 let syncing = false;
 async function syncAds(days) {

@@ -84,3 +84,38 @@ services:
         value: ZShEASHiyQbq9rfvCGKa
       - key: NAVER_CLIENT_SECRET
         sync: false
+
+  # ---------------------------------------------------------------------------------------------
+  # 위플랫폼 스튜디오 (평판·소재 제작·광고 지표 대시보드) — studio/ 폴더, 별도 서비스
+  # 로그인 비밀번호를 바꾸려면 STUDIO_PW_WEPLATFORM01 / STUDIO_PW_BOBW01 을 대시보드에서 입력 (없으면 내장 해시 사용)
+  # ---------------------------------------------------------------------------------------------
+  - type: web
+    name: weplatform-studio
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm ci
+    startCommand: node studio/start.js
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: TZ
+        value: Asia/Seoul
+      - key: NODE_VERSION
+        value: "26"
+      - key: NODE_ENV
+        value: production
+      - key: STUDIO_SESSION_SECRET
+        generateValue: true
+      - key: STUDIO_PW_WEPLATFORM01
+        sync: false
+      - key: STUDIO_PW_BOBW01
+        sync: false
+      # 데이터 보관 (메일 사이트와 같은 Cloudflare 보관소, 이름만 분리)
+      - key: STUDIO_STORE_KEY
+        value: weplatform-studio
+      - key: DATA_STORE_URL
+        value: https://weplatform-mail-relay.tonibae1004.workers.dev
+      - key: DATA_STORE_SECRET
+        sync: false          # Worker 의 RELAY_SECRET 과 동일
+      # 광고 매체 키 (필요한 것만 입력) — META_ACCESS_TOKEN, NAVER_SEARCHAD_KEY/SECRET, GOOGLE_ADS_* , SLACK_WEBHOOK_URL
