@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>위플랫폼 스튜디오</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="loginForm" class="login-card" autocomplete="off">
+    <h1>위플랫폼 스튜디오</h1>
+    <p class="muted">평판 관리 · 소재 제작 · 광고 데이터 통합 대시보드</p>
+    <label>ID<input id="lid" required></label>
+    <label>Password<input id="lpw" type="password" required></label>
+    <button class="btn primary" type="submit">로그인</button>
+    <p id="lerr" class="err"></p>
+  </form>
+</div>
+<div id="app" class="app hidden">
+  <aside class="side">
+    <div class="logo">위플랫폼<br><small>STUDIO</small></div>
+    <nav id="nav"></nav>
+  </aside>
+  <main>
+    <header class="top">
+      <div id="crumb" class="crumb"></div>
+      <div class="top-r">
+        <label class="inline">브랜드 <select id="brandSel"></select></label>
+        <button class="btn" data-act="print">PDF 출력</button>
+        <span id="who" class="muted"></span>
+        <button class="btn" data-act="logout">로그아웃</button>
+      </div>
+    </header>
+    <section id="view"></section>
+  </main>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
