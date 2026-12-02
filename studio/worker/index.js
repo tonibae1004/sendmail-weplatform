@@ -6,9 +6,9 @@ const DEFAULT_STATE = {
     { id: 'bo', name: 'Bang & Olufsen (B&O)', kw: ['뱅앤올룹슨', '베오플레이', '프리미엄 스피커'] },
     { id: 'bw', name: 'Bowers & Wilkins', kw: ['바워스앤윌킨스', '헤드폰 추천', '하이파이 스피커'] },
   ],
-  platforms: {}, adAccounts: {}, competitors: [], lib: [], events: [], kwHist: [], camps: [], ugc: {}, social: {}, thr: 2, assignees: ['김담당', '이담당', '박담당'], noti: [], inboxState: {},
+  platforms: {}, adAccounts: {}, influencers: [], tpl: null, competitors: [], lib: [], events: [], kwHist: [], camps: [], ugc: {}, social: {}, thr: 2, assignees: ['김담당', '이담당', '박담당'], noti: [], inboxState: {},
 };
-const STAFF_KEYS = Object.keys(DEFAULT_STATE), CLIENT_KEYS = ['lib', 'events', 'camps', 'ugc', 'noti', 'inboxState', 'kwHist'];
+const STAFF_KEYS = Object.keys(DEFAULT_STATE), CLIENT_KEYS = ['influencers', 'tpl', 'lib', 'events', 'camps', 'ugc', 'noti', 'inboxState', 'kwHist'];
 // 기본 계정: PBKDF2-SHA256(100k) 해시만 보관. 비밀번호를 바꾸려면 secret STUDIO_PW_WEPLATFORM01 / STUDIO_PW_BOBW01 설정 (설정되면 그 값 사용)
 const USERS = {
   weplatform01: { role: 'staff', name: '위플랫폼 직원', env: 'STUDIO_PW_WEPLATFORM01', salt: 'f20aedfece97f03e3be4f3584d42947f', hash: '9e35690c6a2a98b179c744ebd04dddc6239611dc5c62ca29d2ea64438e1133ee' },
@@ -42,7 +42,7 @@ async function sessionUser(req, env) {
 const pub = u => ({ id: u.id, role: u.role, name: u.name, brands: u.brands || null });
 
 async function getState(env) { return { ...JSON.parse(JSON.stringify(DEFAULT_STATE)), ...(await env.STUDIO.get('state', 'json') || {}) }; }
-const viewFor = (st, u) => u.role === 'staff' ? st : { ...st, adAccounts: {}, brands: st.brands.filter(b => u.brands.includes(b.id)), competitors: [], platforms: Object.fromEntries(Object.entries(st.platforms).filter(([k]) => u.brands.includes(k))) };
+const viewFor = (st, u) => u.role === 'staff' ? st : { ...st, adAccounts: {}, influencers: (st.influencers || []).filter(r => u.brands.includes(r.b)), brands: st.brands.filter(b => u.brands.includes(b.id)), competitors: [], platforms: Object.fromEntries(Object.entries(st.platforms).filter(([k]) => u.brands.includes(k))) };
 
 // ---------- 매체 수집기 ----------
 const COL = {
@@ -145,9 +145,11 @@ async function handle(req, env) {
     if (!STAFF_KEYS.includes(k) || (!staff && !CLIENT_KEYS.includes(k))) return json({ error: 'forbidden key' }, 403);
     if (!('value' in b)) return json({ error: 'value required' }, 400);
     if (k === 'competitors' && b.value.length > 10) return json({ error: '경쟁사는 최대 10개' }, 400);
-    const st = await env.STUDIO.get('state', 'json') || {}; st[k] = b.value; await env.STUDIO.put('state', JSON.stringify(st)); return json({ ok: true });
+    const st = await env.STUDIO.get('state', 'json') || {};
+    if (k === 'influencers' && !staff) b.value = (st.influencers || []).filter(r => !u.brands.includes(r.b)).concat((b.value || []).filter(r => u.brands.includes(r.b))); // 고객사는 자기 브랜드 후보만 수정
+    st[k] = b.value; await env.STUDIO.put('state', JSON.stringify(st)); return json({ ok: true });
   }
-  if (path === 'integrations') return json({ naver: COL.naver.ok(env), google: COL.google.ok(env), meta: COL.meta.ok(env), ga4: !!env.GA4_PROPERTY_ID, higgs: !!env.HIGGSFIELD_API_KEY, slack: !!env.SLACK_WEBHOOK_URL, kakao: !!env.KAKAO_ALIMTALK_KEY });
+  if (path === 'integrations') return json({ naver: COL.naver.ok(env), google: COL.google.ok(env), meta: COL.meta.ok(env), ga4: !!env.GA4_PROPERTY_ID, instagram: !!(env.META_ACCESS_TOKEN && env.IG_USER_ID), higgs: !!env.HIGGSFIELD_API_KEY, slack: !!env.SLACK_WEBHOOK_URL, kakao: !!env.KAKAO_ALIMTALK_KEY });
   if (path === 'ads' && m === 'GET') {
     const ok = new Set(viewFor(await getState(env), u).brands.map(b => b.id)), idx = (await env.STUDIO.get('ads-index', 'json') || []).filter(s => ok.has(s.split(':')[1]));
     const parts = (await Promise.all(idx.map(s => env.STUDIO.get(s)))).filter(Boolean).map(t => t.slice(1, -1)).filter(Boolean); // 파싱 없이 이어 붙임
@@ -155,6 +157,37 @@ async function handle(req, env) {
     return new Response(`{"rows":[${parts.join(',')}]${status ? ',"status":' + status : ''}}`, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } });
   }
   if (path === 'ads/sync' && m === 'POST') { if (!staff) return json({ error: 'staff only' }, 403); const b = await req.json().catch(() => ({})); return json(await syncAds(env, Math.min(+b.days || 7, 365))); }
+  // ---------- 인스타그램 공개 계정 분석 (Meta Graph API · Business Discovery / 해시태그 검색) ----------
+  // 필요: 우리 쪽 인스타그램 비즈니스 계정 ID(IG_USER_ID)와 그 계정의 Graph API 토큰(META_ACCESS_TOKEN).
+  // 대상 계정이 비즈니스/크리에이터 공개 계정이어야 분석된다 (개인 계정은 수동 입력).
+  if (path === 'ig/enrich' && m === 'POST') {
+    if (!env.META_ACCESS_TOKEN || !env.IG_USER_ID) return json({ error: 'instagram not configured' }, 501);
+    const { usernames } = await req.json().catch(() => ({})), list = [...new Set((usernames || []).map(x => String(x).replace(/^@/, '').trim()).filter(Boolean))].slice(0, 15), v = env.META_API_VERSION || 'v21.0';
+    const out = await Promise.all(list.map(async un => {
+      const f = 'business_discovery.username(' + un + '){username,name,biography,followers_count,follows_count,media_count,profile_picture_url,media.limit(30){like_count,comments_count,timestamp,permalink,caption,media_type}}';
+      try {
+        const r = await fetch(`https://graph.facebook.com/${v}/${env.IG_USER_ID}?fields=${encodeURIComponent(f)}`, { headers: { Authorization: 'Bearer ' + env.META_ACCESS_TOKEN } }), j = await r.json();
+        if (!r.ok) return { username: un, error: (j.error && j.error.error_user_msg) || (j.error && j.error.message) || r.status };
+        const bd = j.business_discovery, media = (bd.media && bd.media.data) || [], fl = bd.followers_count || 0, cut = Date.now() - 30 * 864e5;
+        const eng = media.length ? media.reduce((s, x) => s + (x.like_count || 0) + (x.comments_count || 0), 0) / media.length : 0;
+        const email = ((bd.biography || '').match(/[\w.+-]+@[\w-]+\.[\w.-]+/) || [''])[0];
+        return { username: bd.username, name: bd.name || '', bio: (bd.biography || '').slice(0, 300), followers: fl, follows: bd.follows_count || 0, mediaCount: bd.media_count || 0, avatar: bd.profile_picture_url || '', er: fl ? eng / fl : 0, avgLikes: Math.round(media.reduce((s, x) => s + (x.like_count || 0), 0) / (media.length || 1)), avgComments: Math.round(media.reduce((s, x) => s + (x.comments_count || 0), 0) / (media.length || 1)), posts30: media.filter(x => Date.parse(x.timestamp) >= cut).length, email, recent: media.slice(0, 6).map(x => ({ url: x.permalink, likes: x.like_count || 0, comments: x.comments_count || 0, cap: (x.caption || '').slice(0, 80) })), captions: media.map(x => x.caption || '').join(' ').slice(0, 6000) };
+      } catch (e) { return { username: un, error: e.message }; }
+    }));
+    return json({ rows: out });
+  }
+  if (path === 'ig/hashtag') {
+    if (!env.META_ACCESS_TOKEN || !env.IG_USER_ID) return json({ error: 'instagram not configured' }, 501);
+    const q = (url.searchParams.get('q') || '').replace(/^#/, '').replace(/\s+/g, ''), v = env.META_API_VERSION || 'v21.0', H = { Authorization: 'Bearer ' + env.META_ACCESS_TOKEN };
+    if (!q) return json({ error: 'q required' }, 400);
+    try {
+      const r1 = await fetch(`https://graph.facebook.com/${v}/ig_hashtag_search?user_id=${env.IG_USER_ID}&q=${encodeURIComponent(q)}`, { headers: H }), j1 = await r1.json();
+      if (!r1.ok || !j1.data || !j1.data[0]) return json({ error: (j1.error && j1.error.message) || '해시태그를 찾지 못했습니다' }, 502);
+      const r2 = await fetch(`https://graph.facebook.com/${v}/${j1.data[0].id}/top_media?user_id=${env.IG_USER_ID}&limit=30&fields=${encodeURIComponent('id,caption,like_count,comments_count,permalink,media_type,timestamp')}`, { headers: H }), j2 = await r2.json();
+      if (!r2.ok) return json({ error: (j2.error && j2.error.message) || r2.status }, 502);
+      return json({ rows: (j2.data || []).map(x => ({ url: x.permalink, likes: x.like_count || 0, comments: x.comments_count || 0, cap: (x.caption || '').slice(0, 140), at: x.timestamp })) });
+    } catch (e) { return json({ error: e.message }, 502); }
+  }
   if (path === 'keywords') {
     const q = (url.searchParams.get('q') || '').trim().replace(/\s+/g, ''); if (!q) return json({ error: 'q required' }, 400);
     if (!COL.naver.ok(env) || !env.NAVER_SEARCHAD_CUSTOMER) return json({ error: 'naver not configured' }, 501);

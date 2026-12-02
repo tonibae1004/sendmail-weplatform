@@ -2,7 +2,7 @@
 const KEY = 'wps_state_v1';
 const defaults = () => ({
   brands: JSON.parse(JSON.stringify(DEFAULT_BRANDS)), sel: 'all', platforms: {}, competitors: [], lib: [], events: [],
-  kwHist: [], camps: [], ugc: {}, apis: {}, social: {}, thr: 2, assignees: ['김담당', '이담당', '박담당'], noti: [], inboxState: {}, period: 'month',
+  kwHist: [], camps: [], influencers: [], tpl: null, ugc: {}, apis: {}, social: {}, thr: 2, assignees: ['김담당', '이담당', '박담당'], noti: [], inboxState: {}, period: 'month',
 });
 let S = (() => { try { return { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') }; } catch { return defaults(); } })();
 const LOCAL_UI = { sel: S.sel, period: S.period };
@@ -27,13 +27,13 @@ const save = () => {
   if (MODE === 'server') syncServer();
   window.__extraBrands = S.brands.filter(b => !DEFAULT_BRANDS.some(d => d.id === b.id)).map(b => b.id); };
 window.__extraBrands = S.brands.filter(b => !DEFAULT_BRANDS.some(d => d.id === b.id)).map(b => b.id);
-let USER = null, PAGE = 'dash', CAL = new Date(2026, 10, 1), SUB = {};
+let USER = null, PAGE = 'dash', CAL = new Date(new Date().getFullYear(), new Date().getMonth(), 1), SUB = {};
 
 const NAV = [
   ['', '대시보드'], ['dash', '대시보드'],
   ['grp', '콘텐츠 제작'], ['img', '이미지 생성'], ['vid', '영상 생성'], ['lib', '라이브러리'],
   ['grp', '소셜미디어 관리'], ['cal', '캘린더·캠페인'], ['inbox', 'VOC 통합 수신함'], ['report', '성과 리포트'], ['comp', '경쟁사 모니터링'],
-  ['grp', '인플루언서'], ['ifind', '발굴·매칭'], ['icamp', '캠페인·시딩'], ['iugc', 'UGC 모니터링'],
+  ['grp', '인플루언서'], ['ifind', '인스타 발굴·등록'], ['icamp', '컨택·시딩 관리'], ['iugc', 'UGC 모니터링'],
   ['grp', '평판'], ['rep', '리뷰·브랜드 평판'],
   ['grp', '관리', 'staff'], ['admin', '관리'],
 ].filter(x => x[0] !== '');
@@ -41,7 +41,7 @@ const TITLES = Object.fromEntries(NAV.filter(x => x[0] !== 'grp').map(x => [x[0]
 
 // ---------- 공통 ----------
 const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.remove('hidden'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 2600); };
-const today = () => new Date(2026, 10, 26);
+const today = () => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
 const ymd = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 const brandName = id => id === 'all' ? '전체 브랜드' : (S.brands.find(b => b.id === id) || {}).name || id;
 const curBrand = () => S.sel;
@@ -224,22 +224,67 @@ function vComp() {
   <h4>차별화 제안</h4><div class="item">${esc(c.name)}는 ${ads[0].hook} 소재를 장기 집행 중 → 우리는 <b>실사용 후기 + 매장 청음 O2O</b> 소구로 차별화하고, ${ads[1].hook}은 시즌 소재로 맞대응.</div></div>`;
 }
 
-// ---------- 4. 인플루언서 ----------
-function vIfind() {
-  const cat = sub('ic', '전체'), goal = sub('ig', '리뷰'), min = +sub('im', 0);
-  const w = { 리뷰: [.5, .3, .2], 공동구매: [.3, .3, .4], PPL: [.2, .5, .3] }[goal];
-  const mx = Math.max(...INFL.map(x => x.followers));
-  const list = INFL.filter(x => (cat === '전체' || x.cat === cat) && x.followers >= min).map(x => ({ ...x, score: Math.round((w[0] * (x.er / .08) + w[1] * (x.followers / mx) + w[2] * (1 - x.fake / .2) * (x.cat.includes('오디오') || x.cat.includes('테크') ? 1 : .7)) * 100) })).sort((a, b) => b.score - a.score).slice(0, 8);
-  const cats = ['전체', ...new Set(INFL.map(x => x.cat))];
-  return `<div class="card"><h3>인플루언서 발굴 · 매칭 엔진</h3><div class="row"><label>목적<select data-sel="ig">${['리뷰', '공동구매', 'PPL'].map(g => `<option ${g === goal ? 'selected' : ''}>${g}</option>`).join('')}</select></label><label>카테고리<select data-sel="ic">${cats.map(g => `<option ${g === cat ? 'selected' : ''}>${g}</option>`).join('')}</select></label><label>최소 팔로워<select data-sel="im">${[0, 10000, 50000, 100000].map(g => `<option value="${g}" ${g === min ? 'selected' : ''}>${fmt(g)}</option>`).join('')}</select></label></div>
-  ${table(['추천 후보', '카테고리', '팔로워', '진성 ER', '남성/여성', '주 연령', '의심 계정', '매칭점수', ''], list.map(x => [esc(x.name), x.cat, fmt(x.followers), pct(x.er), x.male + '/' + (100 - x.male), x.age, pct(x.fake, 0), `<b>${x.score}</b>`, `<button class="btn sm" data-act="addcamp" data-id="${x.id}" data-g="${goal}">시딩 추가</button>`]))}
-  <h4>제휴 시너지 제안 (동/이종 카테고리 협업 레퍼런스)</h4><div class="list">${list.slice(0, 3).map(x => `<div class="item"><b>${esc(x.name)}</b> × ${esc(brandName(curBrand()))} — 과거 ${x.collab} 협업 레퍼런스: ${x.cat} 오디언스와 프리미엄 오디오 접점이 겹쳐 “${x.collab} 협업 → 프리미엄 홈 라이프” 공동 콘텐츠 제안.</div>`).join('')}</div></div>`;
+// ---------- 4. 인플루언서 (인스타그램 발굴 → 컨택 → 시딩 CRM) ----------
+const IGSTATUS = ['후보', '컨택 대기', '컨택함', '회신 받음', '협의중', '확정', '게시 완료', '거절/무응답'];
+const DEFTPL = {
+  dm: '안녕하세요 {name}님, {brand} 마케팅을 맡고 있는 위플랫폼입니다.\n{hook}\n{offer} 협업을 제안드리고 싶어 연락드렸어요. 관심 있으시면 편하신 방법(DM/이메일)으로 상세 안내 드리겠습니다. 바쁘신 중에 읽어주셔서 감사합니다.',
+  subject: '[{brand}] {name}님께 협업 제안드립니다',
+  body: '안녕하세요 {name}님,\n\n{brand} 마케팅을 맡고 있는 위플랫폼입니다.\n{hook}\n\n{offer} 협업을 제안드리고자 합니다.\n- 제공: 제품 체험 및 소정의 진행 조건 (협의)\n- 일정/가이드라인: 회신 주시면 제안서를 보내드립니다.\n\n검토 부탁드립니다. 감사합니다.\n위플랫폼 드림',
+};
+const OFFER = { 리뷰: '제품 체험 후 리뷰 콘텐츠', 공동구매: '공동구매 진행', PPL: '유료 광고(PPL) 콘텐츠' };
+const tpl = () => ({ ...DEFTPL, ...(S.tpl || {}) });
+function parseHandle(s) { const m = String(s).match(/instagram\.com\/([A-Za-z0-9._]+)/i) || String(s).trim().match(/^@?([A-Za-z0-9._]{2,30})/); const u = m && m[1].replace(/^@/, ''); return u && !['p', 'reel', 'explore', 'stories', 'tv'].includes(u.toLowerCase()) ? u : null; }
+function fillTpl(t, r) {
+  const brand = brandName(r.b), recent = (r.recent || [])[0], hook = recent && recent.cap ? `최근 올리신 “${recent.cap.replace(/\s+/g, ' ').slice(0, 30)}…” 게시물을 인상 깊게 봤습니다.` : '평소 올리시는 콘텐츠를 잘 보고 있습니다.';
+  return t.replace(/\{name\}/g, r.name || '@' + r.u).replace(/\{brand\}/g, brand).replace(/\{hook\}/g, hook).replace(/\{offer\}/g, OFFER[r.goal] || OFFER['리뷰']);
 }
-const CSTEP = ['제안서 발송', '가이드라인 전달', '포스팅 대기', '업로드 완료'];
+function iScore(r, goal) {
+  const fit = goal === 'PPL' ? Math.min(1, r.followers / 200000) : (r.followers >= 5000 && r.followers <= 150000 ? 1 : Math.max(.2, 1 - Math.abs(Math.log10((r.followers || 1) / 40000)) / 1.5));
+  const er = Math.min(1, (r.er || 0) / .05), act = Math.min(1, (r.posts30 || 0) / 10);
+  const brandWords = (S.brands.find(b => b.id === r.b) || { kw: [] }).kw, txt = (r.bio || '') + ' ' + (r.captions || ''), hit = brandWords.some(k => txt.includes(k)) || (r.cat && /오디오|음향|스피커|인테리어|테크|가전|하이파이/.test(r.cat + ' ' + txt));
+  const w = { 리뷰: [.35, .2, .15, .2, .1], 공동구매: [.25, .3, .15, .15, .15], PPL: [.2, .35, .1, .15, .2] }[goal] || [.3, .25, .15, .2, .1];
+  return Math.round((w[0] * er + w[1] * fit + w[2] * act + w[3] * (hit ? 1 : .3) + w[4] * (r.email ? 1 : .4)) * 100);
+}
+const igUrl = u => 'https://www.instagram.com/' + encodeURIComponent(u) + '/';
+const tagOf = s => String(s).replace(/\s+/g, '');
+function curInfl() { return (S.influencers || []).filter(r => curBrand() === 'all' || r.b === curBrand()); }
+function vIfind() {
+  const goal = sub('ig', '리뷰'), min = +sub('im', 0), kws = [...new Set([...brandKwOpts(), ...(sub('ik', '') ? [sub('ik', '')] : [])])], sfx = ['리뷰', '추천', '후기', '언박싱', '협찬'];
+  const bsel = curBrand() === 'all' ? S.brands[0].id : curBrand(), list = curInfl().map(r => ({ ...r, score: iScore(r, goal) })).filter(r => r.followers >= min).sort((a, b) => b.score - a.score);
+  const igOk = MODE === 'server' && S.apis && S.apis.instagram;
+  const ht = SUB.ht;
+  return `<div class="card"><h3>① 후보 찾기 — 인스타그램 검색 워크벤치</h3>
+  <p class="note">인스타그램은 계정을 자유 검색하는 공식 API가 없습니다. 아래 검색 링크로 <b>해시태그·구글·네이버</b>에서 계정을 찾고, 찾은 계정은 ②에서 핸들만 붙여넣어 등록하세요. 등록하면 팔로워·참여율·게시 빈도·이메일을 자동 분석합니다${igOk ? '' : ' (자동 분석은 서버에 인스타그램 연동 키가 설정되면 켜집니다 — 지금은 수동 입력)'}.</p>
+  <form class="row" data-form="ikw"><input id="ikw" placeholder="키워드 추가 (예: 하이파이, 홈카페)" value="${esc(sub('ik', ''))}" style="max-width:280px"><button class="btn">검색어 만들기</button><label class="inline">목적<select data-sel="ig">${['리뷰', '공동구매', 'PPL'].map(g => `<option ${g === goal ? 'selected' : ''}>${g}</option>`).join('')}</select></label></form>
+  ${table(['검색어', '인스타 해시태그', '구글(인스타 한정)', '네이버', '인기게시물(API)'], kws.flatMap(k => sfx.map(s => { const q = k + ' ' + s, tag = tagOf(k + s); return [esc(q), `<a target="_blank" rel="noopener" href="https://www.instagram.com/explore/tags/${encodeURIComponent(tag)}/">#${esc(tag)}</a>`, `<a target="_blank" rel="noopener" href="https://www.google.com/search?q=${encodeURIComponent('site:instagram.com ' + q)}">검색</a>`, `<a target="_blank" rel="noopener" href="https://search.naver.com/search.naver?query=${encodeURIComponent(q + ' 인스타그램')}">검색</a>`, igOk ? `<button class="btn sm" data-act="htfetch" data-t="${esc(tag)}">가져오기</button>` : '<span class="muted">-</span>']; })).slice(0, 20))}
+  ${ht ? `<h4>#${esc(ht.tag)} 인기 게시물 (계정은 링크를 열어 확인 → 핸들 입력)</h4>${table(['게시물', '좋아요', '댓글', '내용', '핸들 입력 후 등록'], ht.rows.map((p, i) => [`<a target="_blank" rel="noopener" href="${esc(p.url)}">열기</a>`, fmt(p.likes), fmt(p.comments), esc(p.cap), `<input id="hh${i}" placeholder="@핸들" style="width:130px"> <button class="btn sm" data-act="hadd" data-i="${i}">등록</button>`]))}` : ''}</div>
+  <div class="card"><h3>② 후보 등록 — 핸들/링크 붙여넣기</h3>
+  <form class="list" data-form="igadd"><textarea id="igtxt" placeholder="한 줄에 한 명. @핸들, 인스타 URL 모두 가능. 이메일을 알면 뒤에 쉼표로 (예: @sound_lab, hello@mail.com)"></textarea>
+  <div class="row"><label class="inline">브랜드 <select id="igb">${S.brands.map(b => `<option value="${b.id}" ${b.id === bsel ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label><label class="inline">분야 <input id="igc" placeholder="예: 오디오/인테리어" style="width:160px"></label><button class="btn primary">등록 + 분석</button></div></form></div>
+  <div class="card"><h3>③ 후보 리스트 — 매칭점수순 (${list.length}명)</h3>
+  <div class="row"><label class="inline">최소 팔로워<select data-sel="im">${[0, 5000, 10000, 50000, 100000].map(g => `<option value="${g}" ${g === min ? 'selected' : ''}>${fmt(g)}</option>`).join('')}</select></label></div>
+  ${list.length ? `<div class="tbl-w"><table><thead><tr><th>계정</th><th>분야</th><th>팔로워</th><th>참여율(%)</th><th>월 게시</th><th>이메일</th><th>점수</th><th>상태</th><th></th></tr></thead><tbody>${list.map(r => `<tr><td class="l"><a target="_blank" rel="noopener" href="${igUrl(r.u)}">@${esc(r.u)}</a>${r.name ? `<br><small class="muted">${esc(r.name)}</small>` : ''}${r.err ? `<br><small class="dn" title="${esc(r.err)}">자동 분석 불가 → 수동 입력</small>` : ''}</td><td><input data-act="ifield" data-id="${r.id}" data-f="cat" value="${esc(r.cat || '')}" style="width:110px"></td><td><input type="number" data-act="ifield" data-id="${r.id}" data-f="followers" value="${r.followers || ''}" style="width:90px"></td><td><input type="number" step="0.1" data-act="ifield" data-id="${r.id}" data-f="er" value="${r.er ? (r.er * 100).toFixed(2) : ''}" style="width:70px"></td><td><input type="number" data-act="ifield" data-id="${r.id}" data-f="posts30" value="${r.posts30 ?? ''}" style="width:56px"></td><td><input data-act="ifield" data-id="${r.id}" data-f="email" value="${esc(r.email || '')}" style="width:170px"></td><td><b>${r.score}</b></td><td>${esc(r.status)}</td><td>${igOk ? `<button class="btn sm" data-act="ireen" data-id="${r.id}">분석 갱신</button> ` : ''}${r.status === '후보' ? `<button class="btn sm primary" data-act="iqueue" data-id="${r.id}">컨택 대기로</button> ` : ''}<button class="btn sm" data-act="idel" data-id="${r.id}">삭제</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">후보가 없습니다. ①에서 찾은 계정을 ②에 붙여넣어 등록하세요.</p>'}
+  <p class="note">참여율 = 최근 게시물 평균(좋아요+댓글) ÷ 팔로워. 점수는 목적(${goal})별 가중치로 참여율·팔로워 적합도·게시 빈도·브랜드 관련성·연락 가능 여부를 합산합니다. 인스타 정책상 가짜 팔로워 비율은 제공되지 않으므로, 참여율이 비정상적으로 낮거나 댓글이 거의 없는 계정은 프로필을 직접 확인하세요.</p></div>`;
+}
 function vIcamp() {
-  const T = ymd(today());
-  return `<div class="card"><h3>캠페인 · 시딩 현황</h3>${S.camps.length ? table(['인플루언서', '목적', '단계', '포스팅 예정일', '상태', ''], S.camps.map(c => [esc(c.name), c.goal, CSTEP[c.step], `<input type="date" value="${c.due}" data-act="campdue" data-id="${c.id}" style="width:auto;padding:3px">`, c.step < 3 && c.due < T ? '<span class="tag bad">미이행</span>' : c.step === 3 ? '<span class="tag ok">완료</span>' : '<span class="tag">진행</span>', `<button class="btn sm" data-act="campnext" data-id="${c.id}" ${c.step >= 3 ? 'disabled' : ''}>다음 단계</button> <button class="btn sm" data-act="campremind" data-id="${c.id}">리마인드</button>`])) : '<p class="muted">발굴·매칭 화면에서 후보를 추가하세요.</p>'}
-  <p class="note">단계 전환 시 제안서/원고·영상 가이드라인 메일(또는 DM)이 자동 발송되도록 이 저장소의 메일 발송 모듈(Brevo/Resend)과 연결할 수 있습니다. 현재는 기록만 남깁니다.</p>${S.camps.flatMap(c => c.log || []).slice(-5).reverse().map(l => `<div class="note">${esc(l)}</div>`).join('')}</div>`;
+  const T = ymd(today()), all = curInfl().filter(r => r.status !== '후보'), st = sub('ist', '컨택 대기'), t = tpl();
+  const due = all.filter(r => ['컨택함', '회신 받음', '협의중'].includes(r.status) && r.next && r.next <= T);
+  const list = all.filter(r => r.status === st);
+  const cnt = s => all.filter(r => r.status === s).length;
+  const card = r => {
+    const dm = fillTpl(t.dm, r), subj = fillTpl(t.subject, r), body = fillTpl(t.body, r);
+    return `<div class="item"><div class="row"><b><a target="_blank" rel="noopener" href="${igUrl(r.u)}" data-act="ilog" data-id="${r.id}" data-m="프로필 열람">@${esc(r.u)}</a></b><small class="muted">팔로워 ${fmt(r.followers || 0)} · 참여율 ${pct(r.er || 0, 2)} · 점수 ${iScore(r, r.goal || '리뷰')}</small><span class="tag">${esc(brandName(r.b))}</span></div>
+    <div class="row"><label class="inline">목적<select data-act="igoal" data-id="${r.id}">${['리뷰', '공동구매', 'PPL'].map(g => `<option ${g === (r.goal || '리뷰') ? 'selected' : ''}>${g}</option>`).join('')}</select></label><label class="inline">상태<select data-act="ist" data-id="${r.id}">${IGSTATUS.map(s => `<option ${s === r.status ? 'selected' : ''}>${s}</option>`).join('')}</select></label><label class="inline">다음 연락일<input type="date" data-act="inext" data-id="${r.id}" value="${r.next || ''}" style="width:auto"></label></div>
+    <div class="row"><button class="btn sm primary" data-act="icopy" data-id="${r.id}">DM 문구 복사</button><a class="btn sm" target="_blank" rel="noopener" href="${igUrl(r.u)}" data-act="ilog" data-id="${r.id}" data-m="DM 보내러 프로필 열기">프로필 열어 DM 보내기</a>${r.email ? `<a class="btn sm" href="mailto:${esc(r.email)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}" data-act="ilog" data-id="${r.id}" data-m="제안 메일 열기(${esc(r.email)})">제안 메일 쓰기</a>` : '<span class="muted">이메일 없음 → DM으로 컨택</span>'}${r.status === '컨택 대기' ? `<button class="btn sm" data-act="isent" data-id="${r.id}">발송 완료 처리 (3일 후 팔로업)</button>` : ''}</div>
+    <textarea data-act="inote" data-id="${r.id}" placeholder="메모 (조건·회신 내용 등)" style="min-height:44px">${esc(r.note || '')}</textarea>
+    ${(r.log || []).length ? `<details><summary class="muted">컨택 기록 ${r.log.length}건</summary>${r.log.slice().reverse().map(l => `<div class="note">${esc(l.t)} — ${esc(l.m)}</div>`).join('')}</details>` : ''}</div>`;
+  };
+  return `<div class="card"><h3>컨택 · 시딩 관리 (CRM)</h3>
+  <div class="kpis">${IGSTATUS.slice(1).map(s => `<div class="kpi"><small>${s}</small><b>${cnt(s)}</b></div>`).join('')}</div></div>
+  ${due.length ? `<div class="card bad-box"><h3>오늘 팔로업 (${due.length})</h3>${due.map(r => `<div class="row"><b>@${esc(r.u)}</b><span>${esc(r.status)} · 예정 ${r.next}</span><button class="btn sm" data-act="ifollow" data-id="${r.id}">팔로업 완료(3일 후 재알림)</button></div>`).join('')}</div>` : ''}
+  <div class="card"><div class="row">${tabs('ist', IGSTATUS.slice(1).map(s => [s, `${s} (${cnt(s)})`]), st)}</div><div class="list" style="margin-top:10px">${list.map(card).join('') || '<p class="muted">해당 상태의 계정이 없습니다. 발굴 화면에서 “컨택 대기로”를 눌러 보내세요.</p>'}</div></div>
+  <details class="card"><summary><b>메시지 템플릿 편집</b> <span class="muted">({name} {brand} {hook} {offer} 사용 가능)</span></summary><div class="list" style="margin-top:10px"><label>DM<textarea data-act="itpl" data-k="dm" style="min-height:110px">${esc(t.dm)}</textarea></label><label>메일 제목<input data-act="itpl" data-k="subject" value="${esc(t.subject)}"></label><label>메일 본문<textarea data-act="itpl" data-k="body" style="min-height:140px">${esc(t.body)}</textarea></label></div>
+  <p class="note">인스타 DM은 정책상 일괄 자동 발송이 불가능합니다(스팸 제재 위험). 문구는 자동 개인화되어 복사되며 하루 20~30건 이내로 직접 보내세요. 이메일이 있는 계정은 메일이 더 안전하고 회신율이 높습니다.</p></details>`;
 }
 function vIugc() {
   const tag = sub('ugct', '#' + (brandName(curBrand()).replace(/[^\w가-힣]/g, '') || '브랜드')), r = rng('ugc' + tag);
@@ -319,20 +364,59 @@ const ACT = {
   reset: () => { if (confirm('이 브라우저에 저장된 모든 데이터를 초기화할까요?')) { localStorage.removeItem(KEY); location.reload(); } },
   acct: e => { ((S.adAccounts[e.dataset.b] ||= {})[e.dataset.k] = e.value.trim()); save(); },
   adsync: async e => { e.disabled = true; toast('수집 중… (잠시 걸릴 수 있습니다)'); try { const r = await api('ads/sync', { method: 'POST', body: { days: 90 } }); if (r.busy) toast('이미 수집 중입니다'); else toast(r.results.length ? '수집 완료: ' + r.results.map(x => x.tag + (x.ok ? ' ' + x.rows + '행' : ' 실패')).join(', ') : '수집할 계정이 없습니다 (계정 ID · 서버 키 확인)'); await reloadAds(); } catch (er) { toast('수집 실패: ' + er.message); } render(); },
+  htfetch: async e => { toast('인기 게시물 조회 중…'); try { const j = await api('ig/hashtag?q=' + encodeURIComponent(e.dataset.t)); SUB.ht = { tag: e.dataset.t, rows: j.rows }; render(); } catch (er) { toast('조회 실패: ' + er.message + ' (해시태그는 7일에 30개까지 조회 가능)'); } },
+  hadd: e => { const u = parseHandle($('#hh' + e.dataset.i).value); if (!u) return toast('핸들을 입력하세요'); addInfluencers('@' + u, curBrand() === 'all' ? S.brands[0].id : curBrand(), ''); },
+  ifield: e => { const r = S.influencers.find(x => x.id === e.dataset.id), f = e.dataset.f; if (!r) return; r[f] = f === 'er' ? (+e.value || 0) / 100 : ['followers', 'posts30'].includes(f) ? +e.value || 0 : e.value.trim(); save(); render(); },
+  idel: e => { if (!confirm('이 후보를 삭제할까요?')) return; S.influencers = S.influencers.filter(x => x.id !== e.dataset.id); save(); render(); },
+  iqueue: e => { const r = S.influencers.find(x => x.id === e.dataset.id); r.status = '컨택 대기'; r.goal ||= sub('ig', '리뷰'); ilog(r, '컨택 대기로 이동'); save(); toast('컨택·시딩 관리로 이동'); render(); },
+  ireen: async e => { const r = S.influencers.find(x => x.id === e.dataset.id); toast('분석 중…'); await enrich([r]); save(); render(); },
+  ist: e => { const r = S.influencers.find(x => x.id === e.dataset.id); r.status = e.value; ilog(r, '상태 → ' + e.value); if (['컨택함', '회신 받음', '협의중'].includes(e.value) && !r.next) r.next = ymd(new Date(today().getTime() + 3 * 864e5)); save(); render(); },
+  igoal: e => { S.influencers.find(x => x.id === e.dataset.id).goal = e.value; save(); render(); },
+  inext: e => { S.influencers.find(x => x.id === e.dataset.id).next = e.value; save(); render(); },
+  inote: e => { S.influencers.find(x => x.id === e.dataset.id).note = e.value; save(); },
+  isent: e => { const r = S.influencers.find(x => x.id === e.dataset.id); r.status = '컨택함'; r.next = ymd(new Date(today().getTime() + 3 * 864e5)); ilog(r, '제안 발송 완료'); save(); render(); },
+  ifollow: e => { const r = S.influencers.find(x => x.id === e.dataset.id); r.next = ymd(new Date(today().getTime() + 3 * 864e5)); ilog(r, '팔로업 완료'); save(); render(); },
+  ilog: e => { const r = S.influencers.find(x => x.id === e.dataset.id); if (r) { ilog(r, e.dataset.m); save(); } },
+  icopy: e => { const r = S.influencers.find(x => x.id === e.dataset.id), t = fillTpl(tpl().dm, r); ilog(r, 'DM 문구 복사'); save(); navigator.clipboard?.writeText(t).then(() => toast('DM 문구 복사됨 — 프로필 열어 붙여넣기'), () => prompt('복사:', t)); },
+  itpl: e => { S.tpl = { ...tpl(), [e.dataset.k]: e.value }; save(); },
   plat: e => { ((S.platforms[e.dataset.b] ||= {})[e.dataset.p] = e.value); save(); },
 };
+const ilog = (r, m) => { (r.log ||= []).push({ t: new Date().toLocaleString('ko-KR'), m }); };
+async function enrich(rs) { // 서버(Graph API)로 분석. 실패하면 수동 입력으로 남긴다
+  if (MODE !== 'server' || !(S.apis && S.apis.instagram)) return;
+  try {
+    const j = await api('ig/enrich', { method: 'POST', body: { usernames: rs.map(r => r.u) } });
+    for (const x of j.rows) { const r = rs.find(q => q.u.toLowerCase() === x.username.toLowerCase()); if (!r) continue;
+      if (x.error) { r.err = String(x.error); continue; }
+      Object.assign(r, { name: x.name, bio: x.bio, followers: x.followers, er: x.er, posts30: x.posts30, email: r.email || x.email, recent: x.recent, captions: x.captions, avatar: x.avatar, err: '', src: 'api', at: ymd(today()) }); }
+  } catch (er) { rs.forEach(r => r.err = er.message); }
+}
+async function addInfluencers(txt, b, cat) {
+  const rows = String(txt).split(/\n/).map(l => l.trim()).filter(Boolean), add = [];
+  for (const l of rows) {
+    const u = parseHandle(l.split(',')[0]); if (!u) continue; const email = (l.match(/[\w.+-]+@[\w-]+\.[\w.-]+/) || [''])[0];
+    if ((S.influencers || []).some(r => r.b === b && r.u.toLowerCase() === u.toLowerCase()) || add.some(r => r.u.toLowerCase() === u.toLowerCase())) continue;
+    add.push({ id: 'i' + Date.now().toString(36) + Math.floor(Math.random() * 999), b, u, name: '', cat, followers: 0, er: 0, posts30: 0, email, status: '후보', goal: sub('ig', '리뷰'), log: [], src: 'manual' });
+  }
+  if (!add.length) return toast('새로 등록할 계정이 없습니다 (중복이거나 핸들 형식 오류)');
+  toast(add.length + '명 등록' + (MODE === 'server' && S.apis && S.apis.instagram ? ' · 분석 중…' : ''));
+  await enrich(add); (S.influencers ||= []).push(...add); save(); render();
+  const fail = add.filter(r => r.err).length; if (fail) toast(fail + '명은 자동 분석 불가(개인·비공개 계정 등) — 팔로워/참여율을 직접 입력하세요');
+}
 const render0 = () => { if (PAGE === 'img' || PAGE === 'vid') return; render(); };
-document.addEventListener('click', e => { const t = e.target.closest('[data-act]'); if (!t || t.tagName === 'INPUT') return; const f = ACT[t.dataset.act]; if (f) f(t); });
+document.addEventListener('click', e => { const t = e.target.closest('[data-act]'); if (!t || ['INPUT', 'SELECT', 'TEXTAREA'].includes(t.tagName)) return; const f = ACT[t.dataset.act]; if (f) f(t); });
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'brandSel') { S.sel = t.value; save(); render(); }
   else if (t.dataset.sel) { SUB[t.dataset.sel] = t.value; render(); }
-  else if (t.dataset.act && t.tagName === 'INPUT') ACT[t.dataset.act]?.(t);
+  else if (t.dataset.act && ['INPUT', 'SELECT', 'TEXTAREA'].includes(t.tagName)) ACT[t.dataset.act]?.(t);
 });
 document.addEventListener('submit', e => {
   const f = e.target.dataset.form; if (!f) return; e.preventDefault();
   if (f === 'kwsearch') { const q = $('#kwq').value.trim(); SUB.kwq = q; if (q && !S.kwHist.includes(q)) { S.kwHist.unshift(q); S.kwHist = S.kwHist.slice(0, 20); save(); } render();
     if (q && MODE === 'server') api('keywords?q=' + encodeURIComponent(q)).then(j => { SUB.kwReal = j.rows; render(); }, () => { SUB.kwReal = null; }); }
+  if (f === 'ikw') { SUB.ik = $('#ikw').value.trim(); render(); }
+  if (f === 'igadd') addInfluencers($('#igtxt').value, $('#igb').value, $('#igc').value.trim());
   if (f === 'evadd') { S.events.push({ id: 'e' + Date.now(), d: $('#e_d').value, ch: $('#e_c').value, t: $('#e_t').value }); save(); render(); }
   if (f === 'ugcq') { SUB.ugct = $('#ugcq').value.trim(); render(); }
   if (f === 'bradd') { const n = $('#bn').value.trim(); S.brands.push({ id: 'b' + Date.now().toString(36), name: n, kw: [n] }); save(); render(); }
