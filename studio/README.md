@@ -31,6 +31,7 @@ node studio/server.js
 | `STUDIO_PORT` | 포트 (기본 3300) |
 | `STUDIO_DATA_FILE` | 상태 저장 파일 (기본 `data/studio.json`). Render 무료 플랜은 디스크가 초기화되므로 유료 디스크 또는 DB 필요 |
 | `NAVER_SEARCHAD_KEY` / `_SECRET` / `_CUSTOMER` | 검색량 조회 (네이버 검색광고 키워드 도구) — 구현됨 |
+| `IG_USER_ID` (+ `META_ACCESS_TOKEN`) | 인스타그램 계정 자동 분석·해시태그 인기게시물. 우리 쪽 인스타그램 비즈니스 계정 ID와 `instagram_basic`·`pages_read_engagement` 권한 토큰 필요. 대상은 공개 비즈니스/크리에이터 계정 |
 | `SLACK_WEBHOOK_URL` | 긴급 VOC Slack 알림 — 구현됨 |
 | `HIGGSFIELD_API_KEY` | 이미지·영상 생성 — 어댑터 자리만 있음 (`/api/generate/:kind`) |
 | `GOOGLE_ADS_DEVELOPER_TOKEN`, `META_ACCESS_TOKEN`, `GA4_PROPERTY_ID`, `KAKAO_ALIMTALK_KEY` | 연동 상태 표시만 구현, 데이터 수집은 미구현 |
