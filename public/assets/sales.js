@@ -11,7 +11,8 @@ window.WP_EXT = function (WP) {
   routes.dashboard = async () => {
     $('#pageTitle').textContent = '대시보드';
     let period = 'week';
-    const periodName = { week: '이번 주', month: '이번 달', quarter: '이번 분기' };
+    const periodName = { week: '이번 주', month: '이번 달', lastMonth: '지난 달', quarter: '이번 분기', all: '전체 기간' };
+    const periodButton = { week: '이번 주', month: '이번 달', lastMonth: '지난 달', quarter: '분기', all: '전체 기간' };
 
     const draw = async () => {
       const d = await api('/sales/dashboard?period=' + period);
@@ -33,7 +34,8 @@ window.WP_EXT = function (WP) {
         <div class="sdash-head">
           <div><div class="muted small">${esc(d.header.team)} · ${esc(d.header.label)}</div><h2>영업 세일즈 현황</h2></div>
           <div class="inline">
-            ${['week', 'month', 'quarter'].map(p => `<button class="btn ${p === period ? 'btn-primary' : ''}" data-period="${p}">${p === 'quarter' ? '분기' : periodName[p]}</button>`).join('')}
+            <span class="small muted">${esc(d.range.from)} ~ ${esc(d.range.to)}</span>
+            ${['week', 'month', 'lastMonth', 'quarter', 'all'].map(p => `<button class="btn ${p === period ? 'btn-primary' : ''}" data-period="${p}">${periodButton[p]}</button>`).join('')}
             <a class="btn btn-accent" href="#/mail/history">발송내역 열기</a>
           </div>
         </div>

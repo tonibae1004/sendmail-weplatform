@@ -107,13 +107,21 @@ router.get('/sales/dashboard', (req, res) => {
   const now = new Date();
   const thisMon = mondayOf(now);
   const thisWeek = weekInfo(thisMon);
-  const period = ['week', 'month', 'quarter'].includes(req.query.period) ? req.query.period : 'week';
+  const period = ['week', 'month', 'lastMonth', 'quarter', 'all'].includes(req.query.period) ? req.query.period : 'week';
+  const sends = loadSends();
   let from, to;
   if (period === 'month') { from = new Date(now.getFullYear(), now.getMonth(), 1); to = new Date(now.getFullYear(), now.getMonth() + 1, 1); }
+  else if (period === 'lastMonth') { from = new Date(now.getFullYear(), now.getMonth() - 1, 1); to = new Date(now.getFullYear(), now.getMonth(), 1); }
   else if (period === 'quarter') { const q = Math.floor(now.getMonth() / 3); from = new Date(now.getFullYear(), q * 3, 1); to = new Date(now.getFullYear(), q * 3 + 3, 1); }
+  else if (period === 'all') {
+    // 전체 기간: 가장 먼저 등록된 업체·발송부터 오늘까지
+    const firstCompany = db.prepare("SELECT MIN(created_at) AS t FROM companies WHERE created_at <> ''").get().t;
+    const starts = sends.map((s) => s.date.getTime());
+    if (firstCompany) starts.push(parseYmd(String(firstCompany).slice(0, 10)).getTime());
+    from = starts.length ? addDays(new Date(Math.min(...starts)), 0) : addDays(now, 0);
+    to = addDays(now, 1);
+  }
   else { from = thisMon; to = addDays(thisMon, 7); }
-
-  const sends = loadSends();
   const remain = remainingByIndustry(sends);
   const plan = {};
   for (const p of db.prepare('SELECT week_start, industry FROM week_plan').all()) plan[p.week_start] = p.industry;
