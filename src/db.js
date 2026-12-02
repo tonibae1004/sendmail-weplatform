@@ -229,4 +229,20 @@ function isBlocked(sets, { name, website, email }) {
   return null;
 }
 
-module.exports = { db, DATA_DIR, UPLOAD_DIR, addColumn, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, getConfig, deleteSetting, blockedSets, isBlocked };
+// 이미 저장된 업종 이름도 맞춘다 (서버 시작 때 한 번). 바꾼 행 수를 돌려준다
+function normalizeIndustries() {
+  const { canonicalIndustry } = require('./categories');
+  let changed = 0;
+  for (const table of ['companies', 'advertisers', 'documents', 'sends', 'campaigns', 'collect_jobs']) {
+    let values;
+    try { values = db.prepare(`SELECT DISTINCT industry FROM ${table} WHERE industry IS NOT NULL AND industry <> ''`).all().map((r) => r.industry); }
+    catch { continue; }                                   // 그 표에 업종 칸이 없으면 넘어간다
+    for (const v of values) {
+      const c = canonicalIndustry(v);
+      if (c && c !== v) changed += Number(db.prepare(`UPDATE ${table} SET industry = ? WHERE industry = ?`).run(c, v).changes);
+    }
+  }
+  return changed;
+}
+
+module.exports = { normalizeIndustries, db, DATA_DIR, UPLOAD_DIR, addColumn, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, getConfig, deleteSetting, blockedSets, isBlocked };

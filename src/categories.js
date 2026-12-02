@@ -134,4 +134,14 @@ const CATEGORY_TREE = {
 
 const MAJOR_CATEGORIES = Object.keys(CATEGORY_TREE);
 
-module.exports = { INDUSTRIES, PLATFORMS, CATEGORY_TREE, MAJOR_CATEGORIES };
+// 업종 이름 맞추기: 띄어쓰기·'/'·'·' 같은 기호만 다르면 정해진 업종 이름으로 바꾼다 (예: '생활/주방' → '생활주방')
+// 목록에 없는 업종은 앞뒤 공백만 정리해 그대로 둔다
+const industryKey = (s) => String(s || '').replace(/[\s/·・,&+\-_.()]+/g, '').toLowerCase();
+const INDUSTRY_BY_KEY = new Map(INDUSTRIES.map((i) => [industryKey(i), i]));
+function canonicalIndustry(s) {
+  const raw = String(s || '').trim();
+  if (!raw) return '';
+  return INDUSTRY_BY_KEY.get(industryKey(raw)) || raw;
+}
+
+module.exports = { INDUSTRIES, PLATFORMS, CATEGORY_TREE, MAJOR_CATEGORIES, canonicalIndustry };
