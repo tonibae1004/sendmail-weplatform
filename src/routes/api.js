@@ -4,8 +4,8 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const multer = require('multer');
-const { db, UPLOAD_DIR, normalizeDomain, normalizeEmail, splitEmails, blockedSets, isBlocked, getSetting, setSetting, deleteSetting, getConfig } = require('../db');
-const { INDUSTRIES, PLATFORMS, CATEGORY_TREE, canonicalIndustry } = require('../categories');
+const { db, UPLOAD_DIR, companyKeys, companyKeySet, normalizeDomain, normalizeEmail, splitEmails, blockedSets, isBlocked, getSetting, setSetting, deleteSetting, getConfig } = require('../db');
+const { INDUSTRIES, PLATFORMS, CATEGORY_TREE, canonicalIndustry, industryForWebsite } = require('../categories');
 const { parseWorkbook, toWorkbookBuffer } = require('../services/excel');
 const { fetchSheetCsv } = require('../services/sheets');
 const mailer = require('../services/mailer');
@@ -104,14 +104,14 @@ router.post('/companies', (req, res) => {
   if (!b.name) return res.status(400).json({ error: '업체명은 필수입니다.' });
   const r = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, email, phone, note, platform, source)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')`)
-    .run(b.name.trim(), b.website || '', normalizeDomain(b.website), canonicalIndustry(b.industry), b.category_mid || '', b.category_sub || '', normalizeEmail(b.email), b.phone || '', b.note || '', b.platform || '');
+    .run(b.name.trim(), b.website || '', normalizeDomain(b.website), industryForWebsite(b.website, canonicalIndustry(b.industry)), b.category_mid || '', b.category_sub || '', normalizeEmail(b.email), b.phone || '', b.note || '', b.platform || '');
   res.json({ id: Number(r.lastInsertRowid) });
 });
 
 router.put('/companies/:id', (req, res) => {
   const b = req.body || {};
   db.prepare(`UPDATE companies SET name=?, website=?, domain=?, industry=?, category_mid=?, category_sub=?, email=?, phone=?, note=?, platform=? WHERE id=?`)
-    .run(b.name || '', b.website || '', normalizeDomain(b.website), canonicalIndustry(b.industry), b.category_mid || '', b.category_sub || '', normalizeEmail(b.email), b.phone || '', b.note || '', b.platform || '', req.params.id);
+    .run(b.name || '', b.website || '', normalizeDomain(b.website), industryForWebsite(b.website, canonicalIndustry(b.industry)), b.category_mid || '', b.category_sub || '', normalizeEmail(b.email), b.phone || '', b.note || '', b.platform || '', req.params.id);
   res.json({ ok: true });
 });
 
@@ -136,7 +136,8 @@ router.post('/companies/import', memUpload.single('file'), wrap(async (req, res)
   const defSub = req.body.category_sub || '';
   const platform = req.body.platform || '';
   const useSheetAsIndustry = req.body.sheetAsIndustry === '1';
-  const exists = db.prepare("SELECT id FROM companies WHERE (email <> '' AND email = ?) OR (lower(replace(name,' ','')) = ? AND domain = ?)");
+  // 중복: 업체명·웹사이트 주소·이메일 중 하나라도 이미 있으면 건너뛴다 (같은 파일 안의 중복도)
+  const known = companyKeySet();
   const insert = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, email, phone, note, platform, contact_name, source)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'excel')`);
   let added = 0, dup = 0;
@@ -147,10 +148,11 @@ router.post('/companies/import', memUpload.single('file'), wrap(async (req, res)
       const emails = splitEmails(r.email);
       const email = emails[0] || '';
       const sheetInd = canonicalIndustry(r.sheet);
-      const industry = canonicalIndustry(r.industry) || (useSheetAsIndustry && INDUSTRIES.includes(sheetInd) ? sheetInd : defIndustry);
+      const industry = industryForWebsite(r.website, canonicalIndustry(r.industry) || (useSheetAsIndustry && INDUSTRIES.includes(sheetInd) ? sheetInd : defIndustry));
       const domain = normalizeDomain(r.website);
-      const key = (r.name || '').replace(/\s+/g, '').toLowerCase();
-      if (exists.get(email, key, domain)) { dup++; continue; }
+      const keys = companyKeys({ name: r.name || email || domain, website: r.website, email: emails.join(', ') });
+      if (keys.some((k) => known.has(k))) { dup++; continue; }
+      for (const k of keys) known.add(k);
       const note = [r.note, emails.length > 1 ? `추가 이메일: ${emails.slice(1).join(', ')}` : ''].filter(Boolean).join(' / ');
       insert.run(r.name || email || domain, r.website || '', domain, industry, r.category_mid || defMid, r.category_sub || defSub, email, r.phone || '', note, r.platform || platform, r.contact_name || '');
       added++;

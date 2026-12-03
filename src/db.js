@@ -245,4 +245,90 @@ function normalizeIndustries() {
   return changed;
 }
 
-module.exports = { normalizeIndustries, db, DATA_DIR, UPLOAD_DIR, addColumn, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, getConfig, deleteSetting, blockedSets, isBlocked };
+// 웹사이트에 gift가 들어간 업체를 B2B 업종으로 (서버 시작 때). 바꾼 업체 수를 돌려준다
+function applyWebsiteIndustryRules() {
+  return Number(db.prepare("UPDATE companies SET industry = 'B2B' WHERE lower(website) LIKE '%gift%' AND industry <> 'B2B'").run().changes);
+}
+
+// 업체 중복 판단 열쇠: 업체명(띄어쓰기 무시) · 웹사이트 주소(프로토콜·www·끝 '/' 무시, 경로 포함) · 이메일(추가 이메일 포함)
+// 스마트스토어처럼 여러 업체가 쓰는 도메인이 있어 도메인만으로는 같은 업체로 보지 않는다
+const normalizeName = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+function normalizeUrl(url) {
+  return String(url || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+}
+const EXTRA_EMAIL_RE = /추가 이메일:\s*([^/]*)/;
+const EXTRA_SITE_RE = /추가 웹사이트:\s*(\S+(?:,\s*\S+)*)/;
+function companyEmailList(c) {
+  const extra = EXTRA_EMAIL_RE.exec(c.note || '');
+  return Array.from(new Set([...splitEmails(c.email), ...(extra ? splitEmails(extra[1]) : [])]));
+}
+function companyKeys(c) {
+  const keys = [];
+  const n = normalizeName(c.name); if (n) keys.push('n:' + n);
+  const u = normalizeUrl(c.website); if (u) keys.push('u:' + u);
+  for (const e of companyEmailList(c)) keys.push('e:' + e);
+  return keys;
+}
+// 이미 등록된 업체의 열쇠 모음 (가져오기·수집에서 중복 건너뛰기용)
+function companyKeySet() {
+  const set = new Set();
+  for (const c of db.prepare('SELECT name, website, email, note FROM companies').all()) for (const k of companyKeys(c)) set.add(k);
+  return set;
+}
+
+// 중복 업체 합치기: 업체명·웹사이트 주소·이메일 중 하나라도 같으면 한 업체로 본다.
+// 남기는 업체 = 이메일이 있는 것 → 자체 홈페이지(스마트스토어·블로그 등 아닌 것) → 먼저 등록된 것 순.
+// 지우는 업체의 이메일·웹사이트·빈 칸 정보는 남기는 업체로 옮기고, 발송 기록도 남기는 업체로 잇는다.
+const SHARED_SITE_RE = /(^|\.)(naver\.com|instagram\.com|facebook\.com|youtube\.com|kakao\.com|11st\.co\.kr|coupang\.com|gmarket\.co\.kr|auction\.co\.kr)$/;
+function dedupeCompanies() {
+  const rows = db.prepare('SELECT * FROM companies ORDER BY id').all();
+  const parent = new Map(rows.map((c) => [c.id, c.id]));
+  const find = (x) => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
+  const owner = new Map();
+  for (const c of rows) for (const k of companyKeys(c)) {
+    if (!owner.has(k)) owner.set(k, c.id);
+    else { const a = find(owner.get(k)), b = find(c.id); if (a !== b) parent.set(Math.max(a, b), Math.min(a, b)); }
+  }
+  const groups = new Map();
+  for (const c of rows) { const r = find(c.id); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(c); }
+  const score = (c) => (companyEmailList(c).length ? 2 : 0) + (c.website && !SHARED_SITE_RE.test(normalizeDomain(c.website)) ? 1 : 0);
+  const stripExtras = (note) => String(note || '').split(' / ').map((p) => p.trim())
+    .filter((p) => p && !p.startsWith('추가 이메일:') && !p.startsWith('추가 웹사이트:'));
+  const upd = db.prepare(`UPDATE companies SET website=?, domain=?, industry=?, category_mid=?, category_sub=?, email=?, phone=?, note=?, platform=?, contact_name=? WHERE id=?`);
+  const moveSends = db.prepare('UPDATE sends SET company_id = ? WHERE company_id = ?');
+  const del = db.prepare('DELETE FROM companies WHERE id = ?');
+  let merged = 0, removed = 0;
+  const examples = [];
+  db.prepare('BEGIN').run();
+  try {
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      const keep = list.slice().sort((a, b) => score(b) - score(a) || a.id - b.id)[0];
+      const others = list.filter((c) => c.id !== keep.id);
+      const all = [keep, ...others];
+      const pick = (f) => (all.find((c) => String(c[f] || '').trim()) || keep)[f] || '';
+      const website = keep.website || pick('website');
+      const emails = Array.from(new Set(all.flatMap(companyEmailList)));
+      const siteSeen = new Set([normalizeUrl(website)]);
+      const sites = [];
+      for (const c of all) {
+        const extra = EXTRA_SITE_RE.exec(c.note || '');
+        for (const s of [c.website, ...(extra ? extra[1].split(/,\s*/) : [])]) {
+          const u = normalizeUrl(s); if (u && !siteSeen.has(u)) { siteSeen.add(u); sites.push(String(s).trim()); }
+        }
+      }
+      const notes = Array.from(new Set(all.flatMap((c) => stripExtras(c.note))));
+      if (emails.length > 1) notes.push('추가 이메일: ' + emails.slice(1).join(', '));
+      if (sites.length) notes.push('추가 웹사이트: ' + sites.join(', '));
+      upd.run(website, normalizeDomain(website), keep.industry || pick('industry'), keep.category_mid || pick('category_mid'), keep.category_sub || pick('category_sub'),
+        emails[0] || '', keep.phone || pick('phone'), notes.join(' / '), keep.platform || pick('platform'), keep.contact_name || pick('contact_name'), keep.id);
+      for (const c of others) { moveSends.run(keep.id, c.id); del.run(c.id); }
+      merged++; removed += others.length;
+      if (examples.length < 30) examples.push(`${keep.name}(#${keep.id}) ← ${others.map((c) => '#' + c.id).join(', ')}`);
+    }
+    db.prepare('COMMIT').run();
+  } catch (e) { db.prepare('ROLLBACK').run(); throw e; }
+  return { merged, removed, examples };
+}
+
+module.exports = { applyWebsiteIndustryRules, dedupeCompanies, companyKeys, companyKeySet, normalizeIndustries, db, DATA_DIR, UPLOAD_DIR, addColumn, normalizeDomain, normalizeEmail, splitEmails, getSetting, setSetting, getConfig, deleteSetting, blockedSets, isBlocked };

@@ -77,6 +77,13 @@ app.use((err, req, res, next) => {
 
 seedIfEmpty();
 { const n = require('./src/db').normalizeIndustries(); if (n) console.log(`[db] 업종 이름 통일: ${n}행 (예: 생활/주방 → 생활주방)`); }
+{
+  const { dedupeCompanies, applyWebsiteIndustryRules } = require('./src/db');
+  const d = dedupeCompanies();
+  if (d.removed) console.log(`[db] 중복 업체 정리: ${d.merged}곳으로 합치고 ${d.removed}건 삭제 — ${d.examples.join(' | ')}`);
+  const g = applyWebsiteIndustryRules();
+  if (g) console.log(`[db] 웹사이트에 gift가 들어간 업체 ${g}곳 → B2B 업종`);
+}
 persist.start(db);                                // 변경된 데이터를 보관소에 자동 저장
 require('./src/services/inbox').startPolling();   // 받은편지함 자동 확인 (회신·반송·문의 반영)
 mailer.startScheduler();                          // 한도 초과로 예약된 발송 건을 시각이 되면 실행

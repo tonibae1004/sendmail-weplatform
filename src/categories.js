@@ -3,7 +3,7 @@
 // 레퍼런스·고객 등록용 업종 (요청 사양 그대로)
 const INDUSTRIES = [
   '뷰티', '패션', '식품', '가구', '반려동물', '생활주방', '가전디지털', '스포츠', '건강', '건기식',
-  '선물', '자동차', '문구', '교육', '육아', '어린이', '주얼리', '병원', '그외',
+  '선물', '자동차', '문구', '교육', '육아', '어린이', '주얼리', '병원', 'B2B', '그외',
 ];
 
 // DB 수집 대상 플랫폼
@@ -126,6 +126,10 @@ const CATEGORY_TREE = {
     '여성/소아': ['산부인과', '소아청소년과', '산후조리원'],
     '동물병원': ['동물병원', '동물메디컬센터'],
   },
+  'B2B': {
+    '판촉/기념품': ['판촉물', '기념품', '답례품', '굿즈 제작'],
+    '기업선물': ['명절 선물', '임직원 선물', '행사 선물'],
+  },
   '그외': {
     '서비스': ['여행', 'B2B', '부동산', '금융/보험'],
     '기타': ['기타'],
@@ -144,4 +148,10 @@ function canonicalIndustry(s) {
   return INDUSTRY_BY_KEY.get(industryKey(raw)) || raw;
 }
 
-module.exports = { INDUSTRIES, PLATFORMS, CATEGORY_TREE, MAJOR_CATEGORIES, canonicalIndustry };
+// 웹사이트 주소로 정하는 업종: 주소에 gift가 들어 있으면(판촉물·기업선물 업체) B2B
+const B2B_WEBSITE_RE = /gift/i;
+function industryForWebsite(website, industry) {
+  return B2B_WEBSITE_RE.test(String(website || '')) ? 'B2B' : (industry || '');
+}
+
+module.exports = { INDUSTRIES, PLATFORMS, CATEGORY_TREE, MAJOR_CATEGORIES, canonicalIndustry, industryForWebsite };

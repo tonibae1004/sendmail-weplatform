@@ -1,8 +1,8 @@
 // 플랫폼/카테고리별 온라인 셀러 수집
 //  - 네이버: 네이버 검색 API(쇼핑)로 판매처(mallName)와 링크 수집 (NAVER_CLIENT_ID/SECRET 필요)
 //  - 기타 플랫폼: 플랫폼 검색 페이지를 조회해 판매자/브랜드명과 링크를 추출 (플랫폼 봇 차단 시 안내 메시지 반환)
-const { db, normalizeDomain, getConfig } = require('../db');
-const { PLATFORMS } = require('../categories');
+const { db, normalizeDomain, getConfig, companyKeys, companyKeySet } = require('../db');
+const { PLATFORMS, industryForWebsite } = require('../categories');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
@@ -79,15 +79,16 @@ async function runJob(jobId) {
   db.prepare("UPDATE collect_jobs SET status = 'running' WHERE id = ?").run(jobId);
   try {
     const items = await collect(job);
-    const exists = db.prepare("SELECT id FROM companies WHERE lower(replace(name,' ','')) = ? AND (domain = ? OR ? = '')");
+    const known = companyKeySet();                 // 업체명·웹사이트 주소·이메일이 이미 있으면 건너뛴다
     const insert = db.prepare(`INSERT INTO companies(name, website, domain, industry, category_mid, category_sub, note, platform, source)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'collect')`);
     let added = 0;
     for (const it of items) {
       const domain = normalizeDomain(it.website);
-      const key = it.name.replace(/\s+/g, '').toLowerCase();
-      if (exists.get(key, domain, domain)) continue;
-      insert.run(it.name, it.website || '', domain, job.industry, job.category_mid, job.category_sub, it.note || '', job.platform);
+      const keys = companyKeys({ name: it.name, website: it.website });
+      if (keys.some((k) => known.has(k))) continue;
+      for (const k of keys) known.add(k);
+      insert.run(it.name, it.website || '', domain, industryForWebsite(it.website, job.industry), job.category_mid, job.category_sub, it.note || '', job.platform);
       added++;
     }
     db.prepare("UPDATE collect_jobs SET status = 'done', found = ?, added = ?, message = ?, finished_at = datetime('now','localtime') WHERE id = ?")
