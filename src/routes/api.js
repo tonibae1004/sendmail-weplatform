@@ -457,6 +457,21 @@ router.post('/mail/campaigns/:id/resume', (req, res) => {
   if (c.status !== 'sending') { db.prepare("UPDATE campaigns SET status = 'queued', error = '' WHERE id = ?").run(id); mailer.runCampaign(id); }
   res.json({ ok: true, queued });
 });
+// 이미 만든 캠페인의 아직 안 나간 건(대기·예약)에 자료를 파일로 첨부하거나, 첨부를 뺀다 (이미 보낸 건은 그대로)
+router.post('/mail/campaigns/:id/attach', (req, res) => {
+  const id = Number(req.params.id);
+  const c = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id);
+  if (!c) return res.status(404).json({ error: '캠페인이 없습니다.' });
+  if (c.status === 'sending') return res.status(409).json({ error: '발송 중인 캠페인은 바꿀 수 없습니다. 끝나거나 예약 상태일 때 바꿔 주세요.' });
+  const b = req.body || {};
+  const documentId = b.documentId ? Number(b.documentId) : null;
+  const doc = documentId ? db.prepare('SELECT * FROM documents WHERE id = ?').get(documentId) : null;
+  if (documentId && !doc) return res.status(400).json({ error: '자료를 찾을 수 없습니다.' });
+  const attach = doc && b.attach !== false ? 1 : 0;
+  if (attach) { const problem = mailer.attachProblem(doc); if (problem) return res.status(400).json({ error: problem }); }
+  db.prepare('UPDATE campaigns SET document_id = ?, document_title = ?, attach_file = ? WHERE id = ?').run(doc ? doc.id : null, doc ? doc.title : '', attach, id);
+  res.json({ ok: true, documentId: doc ? doc.id : null, attach_file: attach });
+});
 // 예약 건을 지금 바로 발송 (오늘 남은 한도 안에서 나가고, 넘치는 건은 다시 예약된다)
 router.post('/mail/campaigns/:id/run-now', (req, res) => {
   const n = db.prepare("UPDATE sends SET status='queued', scheduled_at=NULL WHERE campaign_id = ? AND status='scheduled'").run(req.params.id).changes;

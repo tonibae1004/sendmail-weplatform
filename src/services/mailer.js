@@ -93,10 +93,30 @@ function pacedNumbers() {
 // ---------------------------------------------------------------------------
 // Gmail 스팸 방지 발송 도우미
 // ---------------------------------------------------------------------------
-// 오늘(서버 시간 = 한국 시간) Gmail로 보낸 통수
+// 최근 24시간 동안 Gmail로 보낸 통수. Gmail은 달력 하루가 아니라 '지난 24시간' 단위로 막는다
+// (어제 낮에 많이 보냈으면 오늘 오전에는 그만큼 덜 보낼 수 있다). 반송으로 실패 처리된 건도 Gmail은 보낸 것으로 센다.
 let gmailInflight = 0;                                     // 지금 중계로 보내는 중인 통수 (아직 sent로 기록 전)
 const gmailRoom = (SMTP) => (SMTP.provider === 'gmail' ? SMTP.dailyLimit - gmailSentToday() - gmailInflight : Infinity);
-const gmailSentToday = () => db.prepare("SELECT COUNT(*) AS n FROM sends WHERE status = 'sent' AND provider = 'gmail' AND sent_at >= date('now','localtime')").get().n;
+const GMAIL_WINDOW_SQL = "provider = 'gmail' AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= datetime('now', 'localtime', '-24 hours')";
+const gmailSentToday = () => db.prepare(`SELECT COUNT(*) AS n FROM sends WHERE ${GMAIL_WINDOW_SQL}`).get().n;
+// Gmail 한도에 걸린 나머지 건을 언제 다시 보낼지: 24시간 창에서 오래된 발송이 빠져 want통 자리가 나는 시각.
+// 밤(GMAIL_NIGHT_HOUR시 이후)이나 아침 발송 시각 전이면 그날/다음 날 MAIL_SCHEDULE_HOUR시로 미룬다.
+const GMAIL_NIGHT_HOUR = 20;
+function gmailResumeTime(SMTP, want, assumeFull = false) {
+  const times = db.prepare(`SELECT sent_at FROM sends WHERE ${GMAIL_WINDOW_SQL} ORDER BY sent_at`).all().map((r) => r.sent_at);
+  // assumeFull: 한도에 걸려 멈춘 경우 — Gmail이 세는 양이 우리 기록보다 많을 수 있어, 지금은 자리가 없다고 보고 계산한다
+  const room = assumeFull ? 0 : SMTP.dailyLimit - times.length;
+  const need = Math.min(Math.max(1, want), 50) - Math.max(0, room);       // 자리가 이만큼 더 나야 한다 (0 이하면 지금도 된다)
+  const p = (n) => String(n).padStart(2, '0');
+  const fmtLocal = (d) => `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:00`;
+  const oldest = need > 0 ? times[Math.min(need, times.length) - 1] : null;
+  let d = oldest ? new Date(Date.parse(String(oldest).replace(' ', 'T')) + 24 * 3600e3 + 2 * 60e3) : new Date(Date.now() + 2 * 60e3);
+  if (!(d.getTime() > Date.now())) d = new Date(Date.now() + 2 * 60e3);
+  const startHour = P.providerConfig().startHour;
+  if (d.getHours() >= GMAIL_NIGHT_HOUR) { d.setDate(d.getDate() + 1); d.setHours(startHour, 0, 0, 0); }
+  else if (d.getHours() < startHour) d.setHours(startHour, 0, 0, 0);
+  return fmtLocal(d);
+}
 // 여러 캠페인이 동시에 돌아도 전체로 한 번에 한 통만, 정해진 간격으로 나가게 한 줄로 세운다
 let pacedLock = Promise.resolve();
 let nextPacedAt = 0;
@@ -719,8 +739,9 @@ async function runSmtpCampaign(cid, camp, doc) {
   const stop = (reason) => { if (!aborted) setCampaignError(cid, reason); aborted = true; };
   const deferRest = () => {
     const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
-    scheduleSends(rest, P.nextScheduleTime());
-    console.warn(`[mailer] Gmail 하루 발송 상한 도달 → ${rest.length}건 다음 날 예약`);
+    const when = gmailResumeTime(SMTP, rest.length, true);
+    scheduleSends(rest, when);
+    console.warn(`[mailer] Gmail 24시간 발송 상한 도달 → ${rest.length}건 ${when}에 이어서 발송`);
   };
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
   const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
@@ -951,5 +972,5 @@ module.exports = {
   mailProvider, mailConfig, smtpConfig, mailStatus, smtpStatus, publicUrl,
   createCampaign, runCampaign, startScheduler, sendTestMail, verifySmtp, verifyProvider,
   applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError, attachProblem, ATTACH_MAX_BYTES,
-  quotaStatus: P.quotaStatus, gmailSentToday, scheduleCampaign, nextScheduleTime: P.nextScheduleTime,
+  quotaStatus: P.quotaStatus, gmailSentToday, gmailResumeTime, scheduleCampaign, attachProblem, nextScheduleTime: P.nextScheduleTime,
 };

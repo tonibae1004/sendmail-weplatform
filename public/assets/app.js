@@ -579,7 +579,7 @@
       const qn = await api('/mail/quota').catch(() => null);
       const over = isApi && qn && qn.limit ? Math.max(0, r.ok - qn.remaining) : 0;
       const gm = !isApi && qn && qn.gmail ? qn.gmail : null;
-      // Gmail: 하루 상한을 넘는 분량은 다음 날 9시로 (예약 발송이면 그날 보낸 양을 알 수 없으니 상한만 안내)
+      // Gmail: 최근 24시간 상한을 넘는 분량은 자리가 나는 대로 이어서 (예약 발송이면 그때 보낸 양을 알 수 없으니 상한만 안내)
       const gRoom = gm ? Math.max(0, gm.limit - (p.scheduleAt ? 0 : gm.sentToday)) : Infinity;
       const gOver = gm ? Math.max(0, r.ok - gRoom) : 0;
       const when = p.scheduleAt ? p.scheduleAt.replace('T', ' ') : '';
@@ -588,7 +588,7 @@
         p.scheduleAt ? `${fmt(r.ok)}건을 ${when}에 발송하도록 예약합니다. (제외 ${fmt(r.excluded)}건)` : `${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)`,
         sw.length ? `스팸 필터가 자주 걸러내는 표현(${sw.join(', ')})이 있습니다.` : '',
         over ? `오늘 남은 한도가 ${fmt(qn.remaining)}건이라 ${fmt(over)}건은 다음 날 ${qn.startHour}시에 자동 발송됩니다.` : '',
-        gOver ? `Gmail 하루 상한 ${fmt(gm.limit)}통${p.scheduleAt ? '' : `(오늘 ${fmt(gm.sentToday)}통 보냄)`}을 넘는 ${fmt(gOver)}건은 다음 날부터 매일 오전 9시에 이어서 발송됩니다.` : '',
+        gOver ? `Gmail 24시간 상한 ${fmt(gm.limit)}통${p.scheduleAt ? '' : `(최근 24시간 ${fmt(gm.sentToday)}통 보냄)`}을 넘는 ${fmt(gOver)}건은 24시간 전에 보낸 메일이 빠지며 자리가 나는 대로 이어서 발송됩니다. (밤에는 다음 날 오전 ${qn.startHour || 9}시)` : '',
       ].filter(Boolean);
       if (!(await confirmBox(lines.join('\n')))) return;
       $('#mSend', container).disabled = true;
@@ -666,11 +666,15 @@
     const nQueued = c.status !== 'sending' && c.status !== 'queued' ? sends.filter(s => s.status === 'queued').length : 0;
     const nRetry = sends.filter(s => s.status === 'failed' && !/^반송|수신거부/.test(s.error || '') && !s.unsubscribed_at).length;
     const nDeliv = sends.filter(s => s.delivered_at).length, nOpen = sends.filter(s => s.doc_opens > 0).length, nUnsub = sends.filter(s => s.unsubscribed_at).length;
+    // 아직 안 나간 건(예약·대기)이 있으면 첨부할 자료를 바꿀 수 있다 (이미 보낸 건은 그대로)
+    const nUnsent = sends.filter(s => s.status === 'scheduled' || s.status === 'queued').length;
+    const docs = nUnsent && c.status !== 'sending' ? await api('/documents').then(d => d.rows || d).catch(() => []) : [];
+    const attachRow = nUnsent && c.status !== 'sending' ? `<div class="inline mb"><span class="small muted">안 나간 ${fmt(nUnsent)}건에 첨부할 자료:</span><select class="select btn-xs" id="attDoc" style="width:auto;padding:4px 6px"><option value="">첨부 없음</option>${docs.map(d => `<option value="${d.id}" ${c.attach_file && c.document_id === d.id ? 'selected' : ''}>${esc(d.industry || '')} · ${esc(d.title)} (${esc(d.filename || '')})</option>`).join('')}</select><span class="small muted">이미 보낸 건은 바뀌지 않습니다.</span></div>` : '';
     const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 자료 ${esc(c.document_title || '없음')}${c.attach_file ? ' (파일 첨부)' : ''} · 발송자 ${esc(c.sender_name)}${c.ad_mark ? ' · (광고) 표기' : ''}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
       <div class="stat-line mb"><span>대상 <b>${c.total}</b></span><span style="color:var(--ok)">발송 <b>${c.sent}</b></span><span style="color:var(--bad)">실패 <b>${c.failed}</b></span><span class="muted">제외 ${c.skipped}</span>${nSched ? `<span style="color:var(--accent-2,#1c8fd1)">예약 <b>${nSched}</b></span>` : ''}<span>${statusTag(c.status)}</span>
         <span class="muted small" title="발송사 웹훅·자료 링크로 확인된 값">전달확인 ${nDeliv} · 자료열람 ${nOpen}${nUnsub ? ` · 수신거부 ${nUnsub}` : ''}</span>
         <span style="flex:1"></span>${nSched ? `<button class="btn btn-xs" id="runNow" title="예약된 건을 지금 보냅니다 (오늘 한도가 남아 있어야 실제로 나갑니다)">예약 건 지금 발송</button>` : ''}${nQueued ? `<button class="btn btn-xs btn-accent" id="resume" title="멈추기 전 대기 중이던 건만 이어서 보냅니다">남은 ${nQueued}건 이어 보내기</button>` : ''}${nRetry ? `<button class="btn btn-xs" id="retry" title="반송·수신거부 건은 다시 보내지 않습니다">실패 ${nRetry}건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
-      <div class="inline mb"><span class="small muted">선택 항목 회신상태 일괄 변경:</span>${['회신', '관심', '미팅', '거절', '미응답'].map(s => `<button class="btn btn-xs" data-bulk="${s}">${s}</button>`).join('')}</div>
+      ${attachRow}<div class="inline mb"><span class="small muted">선택 항목 회신상태 일괄 변경:</span>${['회신', '관심', '미팅', '거절', '미응답'].map(s => `<button class="btn btn-xs" data-bulk="${s}">${s}</button>`).join('')}</div>
       <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="sAll"></th><th>업체명</th><th>이메일</th><th>업종</th><th>발송</th><th>발송사</th><th>확인</th><th>회신상태</th><th>메모</th><th title="뉴스레터 수신 동의">뉴스레터</th><th>발송시각</th></tr></thead>
       <tbody>${sends.map(s => `<tr><td><input type="checkbox" class="srow" value="${s.id}" ${s.status !== 'sent' ? 'disabled' : ''}></td><td>${esc(s.company_name || '-')}</td><td class="small">${esc(s.email)}</td><td class="small">${esc(s.industry || '')}</td><td>${statusTag(s.status)}${s.error ? `<div class="small muted" title="${esc(s.error)}">${esc(s.error.slice(0, 40))}</div>` : ''}</td>
         <td class="small">${s.provider ? providerName(s.provider) : '-'}</td>
@@ -683,12 +687,16 @@
     $$('[data-consent]', m.el).forEach(cb => cb.onchange = async () => { await api('/sales/sends/' + cb.dataset.consent, { method: 'PUT', body: { newsletter_consent: cb.checked } }); toast(cb.checked ? '뉴스레터 수신 동의로 표시' : '수신 동의 해제', 'ok'); });
     $('#sAll', m.el).onchange = e => $$('.srow:not(:disabled)', m.el).forEach(c => c.checked = e.target.checked);
     $$('[data-bulk]', m.el).forEach(b => b.onclick = async () => { const ids = $$('.srow:checked', m.el).map(c => Number(c.value)); if (!ids.length) return toast('항목을 선택해 주세요.', 'bad'); await api('/mail/sends/bulk-status', { method: 'POST', body: { ids, reply_status: b.dataset.bulk } }); toast(`${ids.length}건 변경`, 'ok'); m.close(); openCampaign(id, onChange); });
+    const ad = $('#attDoc', m.el); if (ad) ad.onchange = async () => {
+      try { await api(`/mail/campaigns/${id}/attach`, { method: 'POST', body: { documentId: ad.value ? Number(ad.value) : null } }); toast(ad.value ? '남은 건은 선택한 자료를 파일로 첨부해 보냅니다.' : '남은 건은 첨부 없이 보냅니다.', 'ok'); m.close(); openCampaign(id, onChange); onChange && onChange(); }
+      catch (e) { toast(e.message, 'bad'); }
+    };
     const rn = $('#runNow', m.el); if (rn) rn.onclick = async () => { await api(`/mail/campaigns/${id}/run-now`, { method: 'POST' }); toast('예약 건 발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
     const r = $('#retry', m.el); if (r) r.onclick = async () => { await api(`/mail/campaigns/${id}/retry`, { method: 'POST' }); toast('재발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
     const rs = $('#resume', m.el); if (rs) rs.onclick = async () => {
       const gmail = META.smtp && META.smtp.provider === 'gmail';
       const total = (gmailSentToday || 0) + nQueued;
-      const warn = gmail ? `\n\n오늘 Gmail로 ${fmt(gmailSentToday || 0)}통을 보냈습니다. 이어 보내면 오늘 ${fmt(total)}통이 됩니다.${total > 450 ? ' 무료 Gmail은 하루 약 500통이 상한이라, 넘으면 계정 발송이 최대 하루 막힐 수 있습니다.' : ''}` : '';
+      const warn = gmail ? `\n\n최근 24시간 동안 Gmail로 ${fmt(gmailSentToday || 0)}통을 보냈습니다. 상한을 넘는 건은 자동으로 예약돼 자리가 나는 대로 나갑니다.` : '';
       if (!(await confirmBox(`남은 대기 ${fmt(nQueued)}건을 이어서 보낼까요?${warn}`))) return;
       try { await api(`/mail/campaigns/${id}/resume`, { method: 'POST' }); toast('이어 보내기를 시작했습니다.', 'ok'); m.close(); onChange && onChange(); } catch (e) { toast(e.message, 'bad'); }
     };
