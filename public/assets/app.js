@@ -588,7 +588,7 @@
         p.scheduleAt ? `${fmt(r.ok)}건을 ${when}에 발송하도록 예약합니다. (제외 ${fmt(r.excluded)}건)` : `${fmt(r.ok)}건을 발송합니다. 진행할까요? (제외 ${fmt(r.excluded)}건)`,
         sw.length ? `스팸 필터가 자주 걸러내는 표현(${sw.join(', ')})이 있습니다.` : '',
         over ? `오늘 남은 한도가 ${fmt(qn.remaining)}건이라 ${fmt(over)}건은 다음 날 ${qn.startHour}시에 자동 발송됩니다.` : '',
-        gOver ? `Gmail 24시간 상한 ${fmt(gm.limit)}통${p.scheduleAt ? '' : `(최근 24시간 ${fmt(gm.sentToday)}통 보냄)`}을 넘는 ${fmt(gOver)}건은 24시간 전에 보낸 메일이 빠지며 자리가 나는 대로 이어서 발송됩니다. (밤에는 다음 날 오전 ${qn.startHour || 9}시)` : '',
+        gOver ? `Gmail 24시간 상한 ${fmt(gm.limit)}통${p.scheduleAt ? '' : `(최근 24시간 ${fmt(gm.sentToday)}통 보냄)`}을 넘는 ${fmt(gOver)}건은 다음 날 오전 ${qn.startHour || 9}시부터 하루 ${fmt(gm.limit)}통씩 이어서 발송됩니다.` : '',
       ].filter(Boolean);
       if (!(await confirmBox(lines.join('\n')))) return;
       $('#mSend', container).disabled = true;

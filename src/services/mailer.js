@@ -86,7 +86,7 @@ function pacedNumbers() {
   return {
     minDelaySec,
     maxDelaySec: Math.max(minDelaySec, numCfg('GMAIL_MAX_DELAY_SEC', 60, 0, 3600)),
-    dailyLimit: Math.floor(numCfg('GMAIL_DAILY_LIMIT', 450, 1, 2000)),      // 하루 발송 상한. 무료 Gmail은 24시간 약 500통에서 막히므로 여유를 둔다
+    dailyLimit: Math.floor(numCfg('GMAIL_DAILY_LIMIT', 500, 1, 2000)),      // 하루 발송 상한 (무료 Gmail은 24시간 약 500통)
   };
 }
 
@@ -113,6 +113,12 @@ function gmailResumeTime(SMTP, want, assumeFull = false) {
   let d = oldest ? new Date(Date.parse(String(oldest).replace(' ', 'T')) + 24 * 3600e3 + 2 * 60e3) : new Date(Date.now() + 2 * 60e3);
   if (!(d.getTime() > Date.now())) d = new Date(Date.now() + 2 * 60e3);
   const startHour = P.providerConfig().startHour;
+  // 오늘(달력 기준) 상한만큼 다 보냈으면 내일 아침 발송 시각 전에는 보내지 않는다
+  const sentToday = db.prepare("SELECT COUNT(*) AS n FROM sends WHERE provider = 'gmail' AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= date('now', 'localtime')").get().n;
+  if (sentToday >= SMTP.dailyLimit) {
+    const morning = new Date(); morning.setDate(morning.getDate() + 1); morning.setHours(startHour, 0, 0, 0);
+    if (d < morning) d = morning;
+  }
   if (d.getHours() >= GMAIL_NIGHT_HOUR) { d.setDate(d.getDate() + 1); d.setHours(startHour, 0, 0, 0); }
   else if (d.getHours() < startHour) d.setHours(startHour, 0, 0, 0);
   return fmtLocal(d);
