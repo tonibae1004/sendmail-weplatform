@@ -727,7 +727,7 @@ const SETTING_FIELDS = [
   { key: 'INBOX_STORE_ALL', group: 'inbox', label: '회신·반송·문의 외의 받은 메일도 수신함에 기록 (true / false)', secret: false, def: 'false' },
   // 웹훅
   { key: 'WEBHOOK_TOKEN', group: 'webhook', label: '웹훅 비밀 토큰 (Brevo·Resend 웹훅 주소의 ?token= 값)', secret: true },
-  // 하이웍스 (보류: 정보만 보관)
+  // 하이웍스 (회사 메일 발송)
   { key: 'SMTP_HOST', group: 'hiworks', label: '보내는 서버 (SMTP)', secret: false, def: 'smtps.hiworks.com' },
   { key: 'SMTP_PORT', group: 'hiworks', label: 'SMTP 포트', secret: false, def: '465' },
   { key: 'SMTP_SECURE', group: 'hiworks', label: 'SSL/TLS 사용 (true/false)', secret: false, def: 'true' },

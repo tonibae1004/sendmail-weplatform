@@ -321,7 +321,7 @@ window.WP_EXT = function (WP) {
               <code class="mono small" style="display:block;word-break:break-all;margin:4px 0">${esc(d.webhooks.resend)}</code>
               <div class="small muted" style="margin-top:8px">토큰을 새로 만들면 두 서비스에 등록한 주소도 다시 바꿔야 합니다. 반송(hard bounce) · 스팸 신고 · 수신거부는 영업정지 리스트에 자동 추가됩니다.</div></div>` : '')}
 
-          ${card('5. 하이웍스 (보류 — 정보만 보관)', '현재 발송 · 수신에 쓰지 않습니다. 다시 쓰려면 발송 경로를 hiworks로 바꾸고 SMTP 중계 서버가 필요합니다 (해외 IP 차단)', by('hiworks'))}
+          ${card('5. 하이웍스 (회사 메일 발송)', '발송 경로를 hiworks로 두면 contact@weplatform.kr 계정으로 보냅니다. 로그인 아이디는 계정 전체 주소, 비밀번호는 하이웍스 메일 비밀번호(메일 전용 비밀번호를 쓰면 그것)를 넣어 주세요. 하이웍스는 해외 IP를 막아 아래 중계 서버(서울 리전)를 거쳐 보냅니다.', by('hiworks'))}
           ${card('SMTP 중계 서버 (Cloudflare Worker · 비상 발송용)', 'API 발송에는 필요 없습니다. Render 무료 플랜은 SMTP 포트가 막혀 있어 발송 경로를 gmail · hiworks로 바꿀 때만 이 중계 서버를 거칩니다', by('relay'))}
           ${card('네이버 검색 API', 'DB수집 › 네이버 플랫폼 수집에 사용 (네이버 개발자센터 › 애플리케이션 › 검색 API)', by('naver'), testBtn('testNaver', '네이버 API 테스트'))}
           ${card('구글 시트 연동', '영업정지 리스트 · 기광고주 시트 동기화 URL (시트 공유: 링크가 있는 모든 사용자)', by('sheets'), testBtn('testSheet', '시트 연결 테스트'))}
