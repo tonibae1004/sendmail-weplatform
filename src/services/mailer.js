@@ -105,29 +105,26 @@ const GMAIL_WINDOW_SQL = "provider = ? AND status IN ('sent', 'failed') AND sent
 const DAY_SQL = "provider = ? AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= date('now', 'localtime')";
 // provider: 'gmail' | 'hiworks' (생략하면 지금 쓰는 발송 경로)
 const gmailSentToday = (provider) => { const p = provider || smtpConfig().provider; return db.prepare(`SELECT COUNT(*) AS n FROM sends WHERE ${p === 'gmail' ? GMAIL_WINDOW_SQL : DAY_SQL}`).get(p).n; };
-// Gmail 한도에 걸린 나머지 건을 언제 다시 보낼지: 24시간 창에서 오래된 발송이 빠져 want통 자리가 나는 시각.
-// 밤(GMAIL_NIGHT_HOUR시 이후)이나 아침 발송 시각 전이면 그날/다음 날 MAIL_SCHEDULE_HOUR시로 미룬다.
+// 한도에 걸려 못 보낸 나머지 건을 언제 다시 보낼지: 다음 오전 발송 시각(MAIL_SCHEDULE_HOUR시, 기본 9시).
+//   지금이 그 시각 전이면 오늘, 지났으면 내일. Gmail은 그 시각에도 24시간 창(우리 기록)이 차 있으면 자리가 나는 시각까지 더 미룬다.
 const GMAIL_NIGHT_HOUR = 20;
-function gmailResumeTime(SMTP, want, assumeFull = false) {
-  if (SMTP.provider !== 'gmail') return P.nextScheduleTime();          // 하이웍스: 다음 날 오전 발송 시각(MAIL_SCHEDULE_HOUR)부터
-  const times = db.prepare(`SELECT sent_at FROM sends WHERE ${GMAIL_WINDOW_SQL} ORDER BY sent_at`).all(SMTP.provider).map((r) => r.sent_at);
-  // assumeFull: 한도에 걸려 멈춘 경우 — Gmail이 세는 양이 우리 기록보다 많을 수 있어, 지금은 자리가 없다고 보고 계산한다
-  const room = assumeFull ? 0 : SMTP.dailyLimit - times.length;
-  const need = Math.min(Math.max(1, want), 50) - Math.max(0, room);       // 자리가 이만큼 더 나야 한다 (0 이하면 지금도 된다)
+function gmailResumeTime(SMTP, want) {
+  if (SMTP.provider !== 'gmail') return P.nextScheduleTime();          // 하이웍스: 다음 날 오전 발송 시각부터
+  const startHour = P.providerConfig().startHour;
   const p = (n) => String(n).padStart(2, '0');
   const fmtLocal = (d) => `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:00`;
-  const oldest = need > 0 ? times[Math.min(need, times.length) - 1] : null;
-  let d = oldest ? new Date(Date.parse(String(oldest).replace(' ', 'T')) + 24 * 3600e3 + 2 * 60e3) : new Date(Date.now() + 2 * 60e3);
-  if (!(d.getTime() > Date.now())) d = new Date(Date.now() + 2 * 60e3);
-  const startHour = P.providerConfig().startHour;
-  // 오늘(달력 기준) 상한만큼 다 보냈으면 내일 아침 발송 시각 전에는 보내지 않는다
-  const sentToday = db.prepare("SELECT COUNT(*) AS n FROM sends WHERE provider = ? AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= date('now', 'localtime')").get(SMTP.provider).n;
-  if (sentToday >= SMTP.dailyLimit) {
-    const morning = new Date(); morning.setDate(morning.getDate() + 1); morning.setHours(startHour, 0, 0, 0);
-    if (d < morning) d = morning;
+  let d = new Date();
+  if (d.getHours() >= startHour) d.setDate(d.getDate() + 1);
+  d.setHours(startHour, 0, 0, 0);
+  // 그 시각 기준 24시간 안에 보낸 기록 → 자리가 모자라면 오래된 것부터 빠지는 시각까지 미룬다
+  const since = fmtLocal(new Date(d.getTime() - 24 * 3600e3));
+  const times = db.prepare("SELECT sent_at FROM sends WHERE provider = ? AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at > ? ORDER BY sent_at").all(SMTP.provider, since).map((r) => r.sent_at);
+  const need = Math.min(Math.max(1, want), 50) - (SMTP.dailyLimit - times.length);
+  if (need > 0) {
+    const t = Date.parse(String(times[Math.min(need, times.length) - 1]).replace(' ', 'T')) + 24 * 3600e3 + 2 * 60e3;
+    if (t > d.getTime()) d = new Date(t);
   }
   if (d.getHours() >= GMAIL_NIGHT_HOUR) { d.setDate(d.getDate() + 1); d.setHours(startHour, 0, 0, 0); }
-  else if (d.getHours() < startHour) d.setHours(startHour, 0, 0, 0);
   return fmtLocal(d);
 }
 // 여러 캠페인이 동시에 돌아도 전체로 한 번에 한 통만, 정해진 간격으로 나가게 한 줄로 세운다
@@ -754,7 +751,7 @@ async function runSmtpCampaign(cid, camp, doc) {
   const stop = (reason) => { if (!aborted) setCampaignError(cid, reason); aborted = true; };
   const deferRest = () => {
     const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
-    const when = gmailResumeTime(SMTP, rest.length, true);
+    const when = gmailResumeTime(SMTP, rest.length);
     scheduleSends(rest, when);
     console.warn(`[mailer] ${SMTP.provider} 발송 상한 도달 → ${rest.length}건 ${when}에 이어서 발송`);
   };
