@@ -2,7 +2,8 @@
 //   기본(api)  : Brevo API(주, 300통/일) → Resend API(보조, 100통/일) 순서로 배정하고, 한도를 넘는 건은 다음 발송 시각으로 예약한다.
 //                HTTPS 호출이므로 Render 무료 플랜에서도 중계 서버 없이 바로 나간다. 첨부는 붙이지 않고 다운로드 링크를 넣는다.
 //   보조(gmail) : Gmail SMTP(앱 비밀번호). 보낸 사람이 Gmail 주소로 바뀌므로 비상용. Render에서는 중계 Worker 필요.
-//   보류(hiworks): 하이웍스 SMTP. 정보만 보관하고 쓰지 않는다.
+//   하이웍스(hiworks): 회사 메일(contact@weplatform.kr) SMTP. 하이웍스는 해외 IP를 막아 서울 리전 중계 Worker로 보낸다.
+//                하루 상한 SMTP_DAILY_LIMIT(기본 300통), 넘치는 건은 Gmail과 같은 방식으로 다음 날 오전 발송 시각부터 이어서 보낸다.
 const nodemailer = require('nodemailer');
 const http = require('http');
 const https = require('https');
@@ -78,6 +79,8 @@ function smtpConfig() {
     // 켜진 상태에서 한도를 넘은 건은 다음 날 MAIL_SCHEDULE_HOUR시로 예약된다.
     paced: provider === 'gmail' && String(getConfig('GMAIL_SAFE_MODE') || 'false').trim().toLowerCase() === 'true',
     ...pacedNumbers(),
+    // 하이웍스 하루 상한 (관리 › API 관리의 SMTP_DAILY_LIMIT). Gmail은 GMAIL_DAILY_LIMIT
+    ...(gmail ? {} : { dailyLimit: (() => { const v = Number(String(getConfig('SMTP_DAILY_LIMIT')).trim()); return Number.isFinite(v) && v >= 1 ? Math.min(5000, Math.floor(v)) : 300; })() }),
   };
 }
 function pacedNumbers() {
@@ -96,14 +99,18 @@ function pacedNumbers() {
 // 최근 24시간 동안 Gmail로 보낸 통수. Gmail은 달력 하루가 아니라 '지난 24시간' 단위로 막는다
 // (어제 낮에 많이 보냈으면 오늘 오전에는 그만큼 덜 보낼 수 있다). 반송으로 실패 처리된 건도 Gmail은 보낸 것으로 센다.
 let gmailInflight = 0;                                     // 지금 중계로 보내는 중인 통수 (아직 sent로 기록 전)
-const gmailRoom = (SMTP) => (SMTP.provider === 'gmail' ? SMTP.dailyLimit - gmailSentToday() - gmailInflight : Infinity);
-const GMAIL_WINDOW_SQL = "provider = 'gmail' AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= datetime('now', 'localtime', '-24 hours')";
-const gmailSentToday = () => db.prepare(`SELECT COUNT(*) AS n FROM sends WHERE ${GMAIL_WINDOW_SQL}`).get().n;
+const gmailRoom = (SMTP) => (SMTP.dailyLimit ? SMTP.dailyLimit - gmailSentToday(SMTP.provider) - gmailInflight : Infinity);
+const GMAIL_WINDOW_SQL = "provider = ? AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= datetime('now', 'localtime', '-24 hours')";
+// 하이웍스는 달력 하루(오늘 0시부터) 단위로 센다
+const DAY_SQL = "provider = ? AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= date('now', 'localtime')";
+// provider: 'gmail' | 'hiworks' (생략하면 지금 쓰는 발송 경로)
+const gmailSentToday = (provider) => { const p = provider || smtpConfig().provider; return db.prepare(`SELECT COUNT(*) AS n FROM sends WHERE ${p === 'gmail' ? GMAIL_WINDOW_SQL : DAY_SQL}`).get(p).n; };
 // Gmail 한도에 걸린 나머지 건을 언제 다시 보낼지: 24시간 창에서 오래된 발송이 빠져 want통 자리가 나는 시각.
 // 밤(GMAIL_NIGHT_HOUR시 이후)이나 아침 발송 시각 전이면 그날/다음 날 MAIL_SCHEDULE_HOUR시로 미룬다.
 const GMAIL_NIGHT_HOUR = 20;
 function gmailResumeTime(SMTP, want, assumeFull = false) {
-  const times = db.prepare(`SELECT sent_at FROM sends WHERE ${GMAIL_WINDOW_SQL} ORDER BY sent_at`).all().map((r) => r.sent_at);
+  if (SMTP.provider !== 'gmail') return P.nextScheduleTime();          // 하이웍스: 다음 날 오전 발송 시각(MAIL_SCHEDULE_HOUR)부터
+  const times = db.prepare(`SELECT sent_at FROM sends WHERE ${GMAIL_WINDOW_SQL} ORDER BY sent_at`).all(SMTP.provider).map((r) => r.sent_at);
   // assumeFull: 한도에 걸려 멈춘 경우 — Gmail이 세는 양이 우리 기록보다 많을 수 있어, 지금은 자리가 없다고 보고 계산한다
   const room = assumeFull ? 0 : SMTP.dailyLimit - times.length;
   const need = Math.min(Math.max(1, want), 50) - Math.max(0, room);       // 자리가 이만큼 더 나야 한다 (0 이하면 지금도 된다)
@@ -114,7 +121,7 @@ function gmailResumeTime(SMTP, want, assumeFull = false) {
   if (!(d.getTime() > Date.now())) d = new Date(Date.now() + 2 * 60e3);
   const startHour = P.providerConfig().startHour;
   // 오늘(달력 기준) 상한만큼 다 보냈으면 내일 아침 발송 시각 전에는 보내지 않는다
-  const sentToday = db.prepare("SELECT COUNT(*) AS n FROM sends WHERE provider = 'gmail' AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= date('now', 'localtime')").get().n;
+  const sentToday = db.prepare("SELECT COUNT(*) AS n FROM sends WHERE provider = ? AND status IN ('sent', 'failed') AND sent_at IS NOT NULL AND sent_at >= date('now', 'localtime')").get(SMTP.provider).n;
   if (sentToday >= SMTP.dailyLimit) {
     const morning = new Date(); morning.setDate(morning.getDate() + 1); morning.setHours(startHour, 0, 0, 0);
     if (d < morning) d = morning;
@@ -749,7 +756,7 @@ async function runSmtpCampaign(cid, camp, doc) {
     const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
     const when = gmailResumeTime(SMTP, rest.length, true);
     scheduleSends(rest, when);
-    console.warn(`[mailer] Gmail 24시간 발송 상한 도달 → ${rest.length}건 ${when}에 이어서 발송`);
+    console.warn(`[mailer] ${SMTP.provider} 발송 상한 도달 → ${rest.length}건 ${when}에 이어서 발송`);
   };
   const isFatal = (e, reason) => /인증 실패\(535\)/.test(reason) || (e && ['unreachable', 'secret', 'connect'].includes(e.relay));
   const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
@@ -759,7 +766,7 @@ async function runSmtpCampaign(cid, camp, doc) {
     const viaRelay = !!SMTP.relayUrl && typeof t.sendBatch === 'function';
     const sendOne = async (s) => {
       const mail = buildMail(s, viaRelay ? placeholder : null);
-      db.prepare('UPDATE sends SET message_id = ?, provider = ? WHERE id = ?').run(mail.messageId, 'gmail', s.id);
+      db.prepare('UPDATE sends SET message_id = ?, provider = ? WHERE id = ?').run(mail.messageId, SMTP.provider, s.id);
       for (let attempt = 1; ; attempt++) {
         try {
           if (viaRelay) {
@@ -795,7 +802,7 @@ async function runSmtpCampaign(cid, camp, doc) {
           if (aborted) return 'stop';
           const cur = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(cid);
           if (!cur) { aborted = true; return 'stop'; }                         // 발송 내역을 지운 경우
-          if (gmailSentToday() >= SMTP.dailyLimit) return 'limit';
+          if (gmailSentToday(SMTP.provider) >= SMTP.dailyLimit) return 'limit';
           const row = db.prepare('SELECT status FROM sends WHERE id = ?').get(s.id);
           if (!row || row.status !== 'queued') return 'skip';                   // 그 사이 다른 곳에서 처리된 건
           let result = 'ok';
@@ -851,7 +858,7 @@ async function runSmtpCampaign(cid, camp, doc) {
         if (at >= 0) messages.push({ to: mail.to, pre: raw.slice(0, at), post: raw.slice(at + placeholderB64.length), shared: true });
         else messages.push({ to: mail.to, pre: raw, post: '', shared: false });
       }
-      tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = 'gmail' WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, s.id)); });
+      tx(() => { const up = db.prepare("UPDATE sends SET message_id = ?, provider = ? WHERE id = ?"); chunk.forEach((s, i) => up.run(mails[i].messageId, SMTP.provider, s.id)); });
       let res;
       try { res = await sendWithShared(messages, batchTimeoutMs(messages.length)); }
       catch (e) {

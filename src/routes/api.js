@@ -250,7 +250,7 @@ router.post('/mail/smtp/verify', wrap(async (req, res) => {
   res.json({ ok: true, ...(r || {}) });
 }));
 // 오늘 발송 한도 사용량 (Brevo · Resend) 과 예약 대기 건수
-router.get('/mail/quota', (req, res) => res.json({ ...mailer.quotaStatus(), gmail: { sentToday: mailer.gmailSentToday(), limit: mailer.smtpConfig().dailyLimit }, nextScheduleAt: mailer.nextScheduleTime() }));
+router.get('/mail/quota', (req, res) => { const S = mailer.smtpConfig(); res.json({ ...mailer.quotaStatus(), gmail: { provider: S.provider, sentToday: mailer.gmailSentToday(S.provider), limit: S.dailyLimit }, nextScheduleAt: mailer.nextScheduleTime() }); });
 
 // 업체 한 곳의 이메일 전부: 대표 이메일 + 등록 때 특이사항에 옮겨 둔 "추가 이메일: a@x.com, b@y.com"
 function companyEmails(c) {
@@ -472,31 +472,23 @@ router.post('/mail/campaigns/:id/attach', (req, res) => {
   db.prepare('UPDATE campaigns SET document_id = ?, document_title = ?, attach_file = ? WHERE id = ?').run(doc ? doc.id : null, doc ? doc.title : '', attach, id);
   res.json({ ok: true, documentId: doc ? doc.id : null, attach_file: attach });
 });
-// 발송 보류: 안 나간 건(예약·대기)을 '보류'로 돌려 자동 발송을 멈춘다 (지우지 않는다)
-router.post('/mail/campaigns/:id/hold', (req, res) => {
+// 예약 시각 변경: 안 나간 예약 건을 정한 시각('YYYY-MM-DD HH:mm')으로 옮긴다. 그 시각에 하루 상한만큼 나가고, 넘치는 건은 다음 날 오전 발송 시각부터 이어서
+router.post('/mail/campaigns/:id/reschedule', (req, res) => {
   const id = Number(req.params.id);
   const c = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(id);
   if (!c) return res.status(404).json({ error: '캠페인이 없습니다.' });
-  if (c.status === 'sending') return res.status(409).json({ error: '발송 중인 캠페인은 보류할 수 없습니다. 이번 묶음이 끝난 뒤 다시 시도해 주세요.' });
-  const n = db.prepare("UPDATE sends SET status = 'held', scheduled_at = NULL WHERE campaign_id = ? AND status IN ('scheduled', 'queued')").run(id).changes;
-  mailer.finishCampaign(id);
-  res.json({ ok: true, held: n });
-});
-// 보류 해제: when 이 있으면 그 시각으로 예약('YYYY-MM-DD HH:mm'), 없으면 지금 발송 (Gmail 하루 상한을 넘는 건은 다음 날 9시부터)
-router.post('/mail/campaigns/:id/unhold', (req, res) => {
-  const id = Number(req.params.id);
+  if (c.status === 'sending') return res.status(409).json({ error: '발송 중인 캠페인은 예약 시각을 바꿀 수 없습니다. 이번 묶음이 끝난 뒤 다시 시도해 주세요.' });
   const when = String((req.body && req.body.when) || '').trim().replace('T', ' ');
-  if (when && !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(when)) return res.status(400).json({ error: '예약 시각 형식이 잘못되었습니다.' });
-  const at = when ? (when.length === 16 ? when + ':00' : when) : null;
-  const n = db.prepare(`UPDATE sends SET status = ?, scheduled_at = ? WHERE campaign_id = ? AND status = 'held'`).run(at ? 'scheduled' : 'queued', at, id).changes;
-  if (!n) return res.status(400).json({ error: '보류 중인 건이 없습니다.' });
-  if (at) mailer.finishCampaign(id);
-  else { db.prepare("UPDATE campaigns SET status = 'queued', error = '' WHERE id = ?").run(id); mailer.runCampaign(id); }
-  res.json({ ok: true, released: n, scheduledAt: at });
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(when)) return res.status(400).json({ error: '예약 시각 형식이 잘못되었습니다. (예: 2026-12-08 09:00)' });
+  const at = when.length === 16 ? when + ':00' : when;
+  const n = db.prepare("UPDATE sends SET status = 'scheduled', scheduled_at = ? WHERE campaign_id = ? AND status IN ('scheduled', 'held')").run(at, id).changes;
+  if (!n) return res.status(400).json({ error: '예약된 건이 없습니다.' });
+  mailer.finishCampaign(id);
+  res.json({ ok: true, scheduled: n, scheduledAt: at });
 });
-// 예약 건을 지금 바로 발송 (오늘 남은 한도 안에서 나가고, 넘치는 건은 다시 예약된다)
+// 예약 건을 지금 바로 발송 (오늘 남은 한도 안에서 나가고, 넘치는 건은 다음 날 오전 발송 시각부터 이어서)
 router.post('/mail/campaigns/:id/run-now', (req, res) => {
-  const n = db.prepare("UPDATE sends SET status='queued', scheduled_at=NULL WHERE campaign_id = ? AND status='scheduled'").run(req.params.id).changes;
+  const n = db.prepare("UPDATE sends SET status='queued', scheduled_at=NULL WHERE campaign_id = ? AND status IN ('scheduled', 'held')").run(req.params.id).changes;
   if (n) mailer.runCampaign(Number(req.params.id));
   res.json({ ok: true, queued: n });
 });
@@ -713,7 +705,7 @@ router.delete('/inquiries/:id', (req, res) => { db.prepare('DELETE FROM inquirie
 // ---------- 관리: API / 연동 설정 ----------
 const SETTING_FIELDS = [
   // 발송 경로
-  { key: 'MAIL_PROVIDER', group: 'provider', label: '발송 경로 (api = Brevo+Resend · gmail = Gmail SMTP 중계 · hiworks = 보류)', secret: false, def: 'api' },
+  { key: 'MAIL_PROVIDER', group: 'provider', label: '발송 경로 (hiworks = 하이웍스 회사 메일 · gmail = Gmail · api = Brevo+Resend)', secret: false, def: 'api' },
   // 주 발송: Brevo · Resend (HTTPS API)
   { key: 'BREVO_API_KEY', group: 'api', label: 'Brevo API 키 (xkeysib-…)', secret: true },
   { key: 'BREVO_DAILY_LIMIT', group: 'api', label: 'Brevo 하루 발송 한도 (무료 300)', secret: false, def: '300' },
@@ -741,6 +733,7 @@ const SETTING_FIELDS = [
   { key: 'SMTP_SECURE', group: 'hiworks', label: 'SSL/TLS 사용 (true/false)', secret: false, def: 'true' },
   { key: 'SMTP_USER', group: 'hiworks', label: '하이웍스 로그인 아이디 (계정 전체 주소)', secret: false },
   { key: 'SMTP_PASS', group: 'hiworks', label: '하이웍스 비밀번호 (메일 전용 비밀번호)', secret: true },
+  { key: 'SMTP_DAILY_LIMIT', group: 'hiworks', label: '하이웍스 하루 발송 상한 (넘는 건은 다음 날 오전 9시부터)', secret: false, def: '300' },
   { key: 'POP3_HOST', group: 'hiworks', label: '받는 서버 (POP3)', secret: false, def: 'pop3s.hiworks.com' },
   { key: 'POP3_PORT', group: 'hiworks', label: 'POP3 포트 (SSL)', secret: false, def: '995' },
   { key: 'POP3_USER', group: 'hiworks', label: '수신 아이디 (비우면 위 로그인 아이디 사용)', secret: false },
