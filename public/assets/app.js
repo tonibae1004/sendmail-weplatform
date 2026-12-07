@@ -46,7 +46,7 @@
   const opts = (arr, sel = '', blank = '선택') => `<option value="">${blank}</option>` + arr.map(v => `<option value="${esc(v)}" ${v === sel ? 'selected' : ''}>${esc(v)}</option>`).join('');
   const industryOpts = (sel = '', blank = '업종 선택') => opts(META.industries, sel, blank);
   const tag = (txt, cls = '') => `<span class="tag ${cls}">${esc(txt)}</span>`;
-  const statusTag = (s) => ({ sent: tag('발송완료', 'ok'), failed: tag('실패', 'bad'), skipped: tag('제외', 'warn'), queued: tag('대기', 'info'), scheduled: tag('예약', 'info'), sending: tag('발송중', 'info'), done: tag('완료', 'ok'), error: tag('오류', 'bad'), running: tag('수집중', 'info') }[s] || tag(s));
+  const statusTag = (s) => ({ sent: tag('발송완료', 'ok'), failed: tag('실패', 'bad'), skipped: tag('제외', 'warn'), queued: tag('대기', 'info'), scheduled: tag('예약', 'info'), held: tag('보류', 'warn'), sending: tag('발송중', 'info'), done: tag('완료', 'ok'), error: tag('오류', 'bad'), running: tag('수집중', 'info') }[s] || tag(s));
   const replyTag = (s) => ({ '회신': tag('회신', 'ok'), '관심': tag('관심', 'info'), '미팅': tag('미팅', 'dark'), '거절': tag('거절', 'bad'), '미응답': tag('미응답') }[s] || tag(s));
   const kindName = (k) => (k === 'newsletter' ? '뉴스레터' : '레퍼런스');
   const platformName = (k) => (META.platforms.find(p => p.key === k) || {}).name || k || '-';
@@ -662,18 +662,20 @@
   async function openCampaign(id, onChange) {
     const { campaign: c, sends, gmailSentToday } = await api('/mail/campaigns/' + id);
     const nSched = sends.filter(s => s.status === 'scheduled').length;
+    const nHeld = sends.filter(s => s.status === 'held').length;
+    const nHoldable = c.status !== 'sending' ? sends.filter(s => s.status === 'scheduled' || s.status === 'queued').length : 0;
     // 오류로 멈춘 뒤 남은 대기 건 · 다시 보내도 되는 실패 건 (반송·수신거부는 제외)
     const nQueued = c.status !== 'sending' && c.status !== 'queued' ? sends.filter(s => s.status === 'queued').length : 0;
     const nRetry = sends.filter(s => s.status === 'failed' && !/^반송|수신거부/.test(s.error || '') && !s.unsubscribed_at).length;
     const nDeliv = sends.filter(s => s.delivered_at).length, nOpen = sends.filter(s => s.doc_opens > 0).length, nUnsub = sends.filter(s => s.unsubscribed_at).length;
     // 아직 안 나간 건(예약·대기)이 있으면 첨부할 자료를 바꿀 수 있다 (이미 보낸 건은 그대로)
-    const nUnsent = sends.filter(s => s.status === 'scheduled' || s.status === 'queued').length;
+    const nUnsent = sends.filter(s => s.status === 'scheduled' || s.status === 'queued' || s.status === 'held').length;
     const docs = nUnsent && c.status !== 'sending' ? await api('/documents').then(d => d.rows || d).catch(() => []) : [];
     const attachRow = nUnsent && c.status !== 'sending' ? `<div class="inline mb"><span class="small muted">안 나간 ${fmt(nUnsent)}건에 첨부할 자료:</span><select class="select btn-xs" id="attDoc" style="width:auto;padding:4px 6px"><option value="">첨부 없음</option>${docs.map(d => `<option value="${d.id}" ${c.attach_file && c.document_id === d.id ? 'selected' : ''}>${esc(d.industry || '')} · ${esc(d.title)} (${esc(d.filename || '')})</option>`).join('')}</select><span class="small muted">이미 보낸 건은 바뀌지 않습니다.</span></div>` : '';
     const m = modal(`<div class="modal-head"><div><h3>${esc(c.subject)}</h3><div class="small muted">${dt(c.created_at)} · ${kindName(c.kind)} · ${esc(c.industry || '-')} · 자료 ${esc(c.document_title || '없음')}${c.attach_file ? ' (파일 첨부)' : ''} · 발송자 ${esc(c.sender_name)}${c.ad_mark ? ' · (광고) 표기' : ''}</div></div><button class="btn btn-xs" data-close>닫기</button></div>
       <div class="stat-line mb"><span>대상 <b>${c.total}</b></span><span style="color:var(--ok)">발송 <b>${c.sent}</b></span><span style="color:var(--bad)">실패 <b>${c.failed}</b></span><span class="muted">제외 ${c.skipped}</span>${nSched ? `<span style="color:var(--accent-2,#1c8fd1)">예약 <b>${nSched}</b></span>` : ''}<span>${statusTag(c.status)}</span>
         <span class="muted small" title="발송사 웹훅·자료 링크로 확인된 값">전달확인 ${nDeliv} · 자료열람 ${nOpen}${nUnsub ? ` · 수신거부 ${nUnsub}` : ''}</span>
-        <span style="flex:1"></span>${nSched ? `<button class="btn btn-xs" id="runNow" title="예약된 건을 지금 보냅니다 (오늘 한도가 남아 있어야 실제로 나갑니다)">예약 건 지금 발송</button>` : ''}${nQueued ? `<button class="btn btn-xs btn-accent" id="resume" title="멈추기 전 대기 중이던 건만 이어서 보냅니다">남은 ${nQueued}건 이어 보내기</button>` : ''}${nRetry ? `<button class="btn btn-xs" id="retry" title="반송·수신거부 건은 다시 보내지 않습니다">실패 ${nRetry}건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
+        <span style="flex:1"></span>${nHeld ? `<button class="btn btn-xs btn-accent" id="unholdNow" title="보류한 건을 지금 보냅니다 (Gmail 하루 상한을 넘는 건은 다음 날 오전 9시부터)">보류 ${nHeld}건 지금 발송</button><button class="btn btn-xs" id="unholdAt" title="보류한 건을 정한 시각에 보냅니다">보류 ${nHeld}건 예약</button>` : ''}${nHoldable ? `<button class="btn btn-xs" id="hold" title="안 나간 건의 자동 발송을 멈춥니다 (지우지 않고 보관)">남은 ${nHoldable}건 보류</button>` : ''}${nSched ? `<button class="btn btn-xs" id="runNow" title="예약된 건을 지금 보냅니다 (오늘 한도가 남아 있어야 실제로 나갑니다)">예약 건 지금 발송</button>` : ''}${nQueued ? `<button class="btn btn-xs btn-accent" id="resume" title="멈추기 전 대기 중이던 건만 이어서 보냅니다">남은 ${nQueued}건 이어 보내기</button>` : ''}${nRetry ? `<button class="btn btn-xs" id="retry" title="반송·수신거부 건은 다시 보내지 않습니다">실패 ${nRetry}건 재발송</button>` : ''}<a class="btn btn-xs" href="/api/mail/campaigns/${c.id}/export">엑셀 다운로드</a></div>
       ${attachRow}<div class="inline mb"><span class="small muted">선택 항목 회신상태 일괄 변경:</span>${['회신', '관심', '미팅', '거절', '미응답'].map(s => `<button class="btn btn-xs" data-bulk="${s}">${s}</button>`).join('')}</div>
       <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="sAll"></th><th>업체명</th><th>이메일</th><th>업종</th><th>발송</th><th>발송사</th><th>확인</th><th>회신상태</th><th>메모</th><th title="뉴스레터 수신 동의">뉴스레터</th><th>발송시각</th></tr></thead>
       <tbody>${sends.map(s => `<tr><td><input type="checkbox" class="srow" value="${s.id}" ${s.status !== 'sent' ? 'disabled' : ''}></td><td>${esc(s.company_name || '-')}</td><td class="small">${esc(s.email)}</td><td class="small">${esc(s.industry || '')}</td><td>${statusTag(s.status)}${s.error ? `<div class="small muted" title="${esc(s.error)}">${esc(s.error.slice(0, 40))}</div>` : ''}</td>
@@ -690,6 +692,22 @@
     const ad = $('#attDoc', m.el); if (ad) ad.onchange = async () => {
       try { await api(`/mail/campaigns/${id}/attach`, { method: 'POST', body: { documentId: ad.value ? Number(ad.value) : null } }); toast(ad.value ? '남은 건은 선택한 자료를 파일로 첨부해 보냅니다.' : '남은 건은 첨부 없이 보냅니다.', 'ok'); m.close(); openCampaign(id, onChange); onChange && onChange(); }
       catch (e) { toast(e.message, 'bad'); }
+    };
+    const hd = $('#hold', m.el); if (hd) hd.onclick = async () => {
+      if (!(await confirmBox(`안 나간 ${fmt(nHoldable)}건의 자동 발송을 멈출까요?\n지우지 않고 '보류'로 보관하며, 나중에 '지금 발송'이나 '예약'으로 다시 보낼 수 있습니다.`))) return;
+      try { const r = await api(`/mail/campaigns/${id}/hold`, { method: 'POST' }); toast(`${fmt(r.held)}건을 보류했습니다.`, 'ok'); m.close(); onChange && onChange(); } catch (e) { toast(e.message, 'bad'); }
+    };
+    const un = $('#unholdNow', m.el); if (un) un.onclick = async () => {
+      if (!(await confirmBox(`보류 ${fmt(nHeld)}건을 지금 보낼까요?\nGmail 하루 상한을 넘는 건은 다음 날 오전 9시부터 이어서 나갑니다.`))) return;
+      try { await api(`/mail/campaigns/${id}/unhold`, { method: 'POST' }); toast('보류 건 발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); } catch (e) { toast(e.message, 'bad'); }
+    };
+    const ua = $('#unholdAt', m.el); if (ua) ua.onclick = async () => {
+      const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0);
+      const p = (n) => String(n).padStart(2, '0');
+      const def = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} 09:00`;
+      const when = window.prompt('보낼 시각 (YYYY-MM-DD HH:mm)', def);
+      if (!when) return;
+      try { const r = await api(`/mail/campaigns/${id}/unhold`, { method: 'POST', body: { when } }); toast(`${fmt(r.released)}건을 ${r.scheduledAt.slice(0, 16)}에 보내도록 예약했습니다.`, 'ok'); m.close(); onChange && onChange(); } catch (e) { toast(e.message, 'bad'); }
     };
     const rn = $('#runNow', m.el); if (rn) rn.onclick = async () => { await api(`/mail/campaigns/${id}/run-now`, { method: 'POST' }); toast('예약 건 발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };
     const r = $('#retry', m.el); if (r) r.onclick = async () => { await api(`/mail/campaigns/${id}/retry`, { method: 'POST' }); toast('재발송을 시작했습니다.', 'ok'); m.close(); onChange && onChange(); };

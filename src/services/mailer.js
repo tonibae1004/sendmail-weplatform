@@ -386,10 +386,12 @@ async function runCampaign(cid) {
   } finally { running.delete(cid); stopKeepAlive(); }
 }
 
-// 캠페인 마무리: 예약 건이 남았으면 scheduled, 아니면 done
+// 캠페인 마무리: 예약 건이 남았으면 scheduled, 보류 건만 남았으면 held, 아니면 done
 function finishCampaign(cid) {
   const left = db.prepare("SELECT COUNT(*) AS n, MIN(scheduled_at) AS next FROM sends WHERE campaign_id = ? AND status = 'scheduled'").get(cid);
+  const held = db.prepare("SELECT COUNT(*) AS n FROM sends WHERE campaign_id = ? AND status = 'held'").get(cid).n;
   if (left.n > 0) db.prepare("UPDATE campaigns SET status = 'scheduled', scheduled_at = ?, error = '' WHERE id = ?").run(left.next, cid);
+  else if (held > 0) db.prepare("UPDATE campaigns SET status = 'held', scheduled_at = NULL, error = '' WHERE id = ?").run(cid);
   else db.prepare("UPDATE campaigns SET status = 'done', scheduled_at = NULL, finished_at = datetime('now','localtime') WHERE id = ?").run(cid);
 }
 
@@ -978,5 +980,5 @@ module.exports = {
   mailProvider, mailConfig, smtpConfig, mailStatus, smtpStatus, publicUrl,
   createCampaign, runCampaign, startScheduler, sendTestMail, verifySmtp, verifyProvider,
   applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError, attachProblem, ATTACH_MAX_BYTES,
-  quotaStatus: P.quotaStatus, gmailSentToday, gmailResumeTime, scheduleCampaign, attachProblem, nextScheduleTime: P.nextScheduleTime,
+  finishCampaign, quotaStatus: P.quotaStatus, gmailSentToday, gmailResumeTime, scheduleCampaign, attachProblem, nextScheduleTime: P.nextScheduleTime,
 };
