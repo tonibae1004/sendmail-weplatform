@@ -128,6 +128,22 @@ function gmailResumeTime(SMTP, want) {
   if (d.getHours() >= GMAIL_NIGHT_HOUR) { d.setDate(d.getDate() + 1); d.setHours(startHour, 0, 0, 0); }
   return fmtLocal(d);
 }
+// Gmail이 거절했을 때 다시 보낼 시각: 24시간 전에 보낸 메일이 빠져 자리가 나기 시작하는 시각(최대 50통 자리 기준).
+// 그 시각이 오늘 발송 종료 시각(20시) 전이면 오늘 바로, 아니면 다음 날 오전 발송 시각부터 (그때도 막히면 다시 이 계산)
+function gmailRefusedRetryTime(SMTP, want) {
+  if (SMTP.provider !== 'gmail') return P.nextScheduleTime();
+  const startHour = P.providerConfig().startHour;
+  const p = (n) => String(n).padStart(2, '0');
+  const fmtLocal = (d) => `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:00`;
+  const times = db.prepare(`SELECT sent_at FROM sends WHERE ${GMAIL_WINDOW_SQL} ORDER BY sent_at`).all(SMTP.provider).map((r) => r.sent_at);
+  const need = Math.min(Math.max(1, want), 50, Math.max(1, times.length));
+  let d = times.length ? new Date(Date.parse(String(times[need - 1]).replace(' ', 'T')) + 24 * 3600e3 + 2 * 60e3) : new Date(Date.now() + 30 * 60e3);
+  if (d.getTime() <= Date.now()) d = new Date(Date.now() + 30 * 60e3);   // 우리 기록상 자리가 있는데도 거절 → 30분 뒤 다시
+  if (d.getHours() < startHour) d.setHours(startHour, 0, 0, 0);
+  if (d.getHours() >= (SMTP.sendEndHour || 20)) { d.setDate(d.getDate() + 1); d.setHours(startHour, 0, 0, 0); }
+  return fmtLocal(d);
+}
+
 // 여러 캠페인이 동시에 돌아도 전체로 한 번에 한 통만, 정해진 간격으로 나가게 한 줄로 세운다
 let pacedLock = Promise.resolve();
 let nextPacedAt = 0;
@@ -760,9 +776,10 @@ async function runSmtpCampaign(cid, camp, doc) {
   let aborted = false;
   let limited = false;                                     // Gmail 하루 한도에 걸림 → 더 보내지 않고 남은 건을 다음 날로 예약
   const stop = (reason) => { if (!aborted) setCampaignError(cid, reason); aborted = true; };
+  let refused = false;                                     // Gmail이 직접 거절(5.4.5) — 우리 기록보다 Gmail이 세는 양이 많거나 계정 한도가 줄어든 경우
   const deferRest = () => {
     const rest = db.prepare("SELECT * FROM sends WHERE campaign_id = ? AND status = 'queued' ORDER BY id").all(cid);
-    const when = gmailResumeTime(SMTP, rest.length);
+    const when = refused ? gmailRefusedRetryTime(SMTP, rest.length) : gmailResumeTime(SMTP, rest.length);
     scheduleSends(rest, when);
     console.warn(`[mailer] ${SMTP.provider} 발송 상한 도달 → ${rest.length}건 ${when}에 이어서 발송`);
   };
@@ -820,7 +837,7 @@ async function runSmtpCampaign(cid, camp, doc) {
             db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id);
             db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
           } catch (e) {
-            if (isDailyLimit(e)) { limited = true; nextPacedAt = Date.now(); return 'limit'; }
+            if (isDailyLimit(e)) { limited = true; refused = true; nextPacedAt = Date.now(); return 'limit'; }
             const reason = explainSmtpError(e) + (e && e.ambiguous ? ' (전달 여부를 확인하지 못해 중복 발송을 막으려고 자동 재시도하지 않았습니다.)' : '');
             db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
             db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
@@ -871,7 +888,7 @@ async function runSmtpCampaign(cid, camp, doc) {
       let res;
       try { res = await sendWithShared(messages, batchTimeoutMs(messages.length)); }
       catch (e) {
-        if (isDailyLimit(e)) { limited = true; return true; }
+        if (isDailyLimit(e)) { limited = true; refused = true; return true; }
         const reason = explainSmtpError(e);
         if (isFatal(e, reason)) { stop(reason); return true; }
         const tries = Math.max(...chunk.map((s) => attempts.get(s.id) || 0)) + 1;
@@ -884,7 +901,7 @@ async function runSmtpCampaign(cid, camp, doc) {
         results.forEach((r, i) => {
           const s = chunk[i]; if (!s) return;
           if (r.ok) { db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id); sent++; return; }
-          if (isDailyLimit({ message: r.error })) { limited = true; return; }      // 대기(queued)로 남겨 두었다가 다음 날 예약
+          if (isDailyLimit({ message: r.error })) { limited = true; refused = true; return; }      // 대기(queued)로 남겨 두었다가 다음 날 예약
           const n = (attempts.get(s.id) || 0) + 1; attempts.set(s.id, n);
           if (r.temp && n < 3) { requeue.push(s); return; }
           const reason = explainSmtpError({ message: r.error, responseCode: r.code || undefined, relay: r.stage || 'http' });
@@ -918,7 +935,7 @@ async function runSmtpCampaign(cid, camp, doc) {
           db.prepare("UPDATE sends SET status = 'sent', sent_at = datetime('now','localtime'), accepted = 1 WHERE id = ?").run(s.id);
           db.prepare('UPDATE campaigns SET sent = sent + 1 WHERE id = ?').run(cid);
         } catch (e) {
-          if (isDailyLimit(e)) { limited = true; return; }
+          if (isDailyLimit(e)) { limited = true; refused = true; return; }
           const reason = explainSmtpError(e);
           db.prepare("UPDATE sends SET status = 'failed', error = ? WHERE id = ?").run(reason.slice(0, 500), s.id);
           db.prepare('UPDATE campaigns SET failed = failed + 1 WHERE id = ?').run(cid);
@@ -996,5 +1013,5 @@ module.exports = {
   mailProvider, mailConfig, smtpConfig, mailStatus, smtpStatus, publicUrl,
   createCampaign, runCampaign, startScheduler, sendTestMail, verifySmtp, verifyProvider,
   applyTemplate, mailVars, buildContent, ensureDocLink, stripDocLink, readToken, docLink, unsubLink, lastRelay, explainSmtpError, attachProblem, ATTACH_MAX_BYTES,
-  finishCampaign, quotaStatus: P.quotaStatus, gmailSentToday, gmailResumeTime, scheduleCampaign, attachProblem, nextScheduleTime: P.nextScheduleTime,
+  finishCampaign, quotaStatus: P.quotaStatus, gmailSentToday, gmailResumeTime, gmailRefusedRetryTime, scheduleCampaign, attachProblem, nextScheduleTime: P.nextScheduleTime,
 };
