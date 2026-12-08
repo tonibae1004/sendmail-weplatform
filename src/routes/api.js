@@ -723,6 +723,11 @@ const SETTING_FIELDS = [
   { key: 'INBOX_PROVIDER', group: 'inbox', label: '회신 받은편지함 (gmail 또는 hiworks)', secret: false, def: 'gmail' },
   { key: 'GMAIL_USER', group: 'gmail', label: 'Gmail 계정 (수신 IMAP · 보조 발송)', secret: false },
   { key: 'GMAIL_APP_PASSWORD', group: 'gmail', label: 'Gmail 앱 비밀번호 (16자리)', secret: true },
+  { key: 'GMAIL_SAFE_MODE', group: 'gmail', label: '분산 발송 (true = 한 통씩 분 단위로 나눠 보냄 · false = 묶음 발송)', secret: false, def: 'true' },
+  { key: 'GMAIL_DAILY_LIMIT', group: 'gmail', label: 'Gmail 하루 발송 상한 (넘는 건은 다음 날 오전 9시부터)', secret: false, def: '500' },
+  { key: 'GMAIL_SEND_END_HOUR', group: 'gmail', label: '하루 발송 종료 시각 (시, 이후에는 다음 날 오전으로)', secret: false, def: '20' },
+  { key: 'GMAIL_MIN_DELAY_SEC', group: 'gmail', label: '분산 발송 최소 간격 (초)', secret: false, def: '20' },
+  { key: 'GMAIL_MAX_DELAY_SEC', group: 'gmail', label: '분산 발송 최대 간격 (초)', secret: false, def: '180' },
   { key: 'INBOX_POLL_MINUTES', group: 'inbox', label: '자동 수신 확인 간격 (분, 0이면 끔)', secret: false, def: '5' },
   { key: 'INBOX_STORE_ALL', group: 'inbox', label: '회신·반송·문의 외의 받은 메일도 수신함에 기록 (true / false)', secret: false, def: 'false' },
   // 웹훅

@@ -74,10 +74,10 @@ function smtpConfig() {
     // 중계 Worker는 데이터 보관소(DATA_STORE_*)와 같은 Worker·같은 비밀키를 쓰므로, 따로 적지 않았으면 그 값을 그대로 쓴다
     relayUrl: (getConfig('MAIL_RELAY_URL') || process.env.DATA_STORE_URL || '').trim().replace(/\/+$/, ''),
     relaySecret: getConfig('MAIL_RELAY_SECRET') || String(process.env.DATA_STORE_SECRET || '').trim(),
-    // ---- Gmail 천천히 보내기(기본 꺼짐): 켜면 한 번에 한 통씩, 통마다 30~60초 간격, 하루 발송 상한 ----
-    // 기본은 중계 묶음 발송(빠름). 받는 쪽에서 스팸 분류가 잦아지면 GMAIL_SAFE_MODE=true 로 켠다.
-    // 켜진 상태에서 한도를 넘은 건은 다음 날 MAIL_SCHEDULE_HOUR시로 예약된다.
-    paced: provider === 'gmail' && String(getConfig('GMAIL_SAFE_MODE') || 'false').trim().toLowerCase() === 'true',
+    // ---- Gmail 분산 발송(기본 켜짐): 한 번에 한 통씩, 하루 상한을 종료 시각까지 고르게 나눈 간격(분 단위)으로 보낸다 ----
+    // 스팸 분류를 줄이려고 몰아 보내지 않는다. GMAIL_SAFE_MODE=false 로 두면 예전처럼 중계 묶음 발송(빠름).
+    // 한도를 넘거나 종료 시각이 지나면 남은 건은 다음 날 MAIL_SCHEDULE_HOUR시로 예약된다.
+    paced: provider === 'gmail' && String(getConfig('GMAIL_SAFE_MODE') || 'true').trim().toLowerCase() !== 'false',
     ...pacedNumbers(),
     // 하이웍스 하루 상한 (관리 › API 관리의 SMTP_DAILY_LIMIT). Gmail은 GMAIL_DAILY_LIMIT
     ...(gmail ? {} : { dailyLimit: (() => { const v = Number(String(getConfig('SMTP_DAILY_LIMIT')).trim()); return Number.isFinite(v) && v >= 1 ? Math.min(5000, Math.floor(v)) : 300; })() }),
@@ -85,10 +85,11 @@ function smtpConfig() {
 }
 function pacedNumbers() {
   const numCfg = (key, def, min, max) => { const raw = String(getConfig(key)).trim(); const v = Number(raw); return Math.min(max, Math.max(min, raw !== '' && Number.isFinite(v) ? v : def)); };
-  const minDelaySec = numCfg('GMAIL_MIN_DELAY_SEC', 30, 0, 3600);
+  const minDelaySec = numCfg('GMAIL_MIN_DELAY_SEC', 20, 0, 3600);
   return {
     minDelaySec,
-    maxDelaySec: Math.max(minDelaySec, numCfg('GMAIL_MAX_DELAY_SEC', 60, 0, 3600)),
+    maxDelaySec: Math.max(minDelaySec, numCfg('GMAIL_MAX_DELAY_SEC', 180, 0, 3600)),
+    sendEndHour: Math.floor(numCfg('GMAIL_SEND_END_HOUR', 20, 1, 24)),      // 이 시각이 지나면 그날 발송을 멈춘다
     dailyLimit: Math.floor(numCfg('GMAIL_DAILY_LIMIT', 500, 1, 2000)),      // 하루 발송 상한 (무료 Gmail은 24시간 약 500통)
   };
 }
@@ -139,7 +140,17 @@ function pacedSlot(fn) {
   pacedLock = run.catch(() => {});
   return run;
 }
-const randomDelayMs = (SMTP) => Math.round((SMTP.minDelaySec + Math.random() * (SMTP.maxDelaySec - SMTP.minDelaySec)) * 1000);
+// 다음 한 통까지 기다릴 시간: (종료 시각까지 남은 시간 ÷ 오늘 더 보낼 수 있는 통수)를 최소~최대 간격 안으로 맞추고 ±25% 흔든다
+// → 아침 9시에 시작하면 500통을 저녁까지 약 80초 간격으로 고르게, 늦게 시작하면 간격을 좁혀 그날 최대한 보낸다
+function randomDelayMs(SMTP) {
+  const end = new Date(); end.setHours(SMTP.sendEndHour || 20, 0, 0, 0);
+  const left = end.getTime() - Date.now();
+  const room = (SMTP.dailyLimit || 500) - gmailSentToday(SMTP.provider);
+  let base = left > 0 && room > 0 ? left / room : SMTP.minDelaySec * 1000;
+  base = Math.min(SMTP.maxDelaySec * 1000, Math.max(SMTP.minDelaySec * 1000, base));
+  return Math.round(base * (0.75 + Math.random() * 0.5));
+}
+const pastSendEnd = (SMTP) => new Date().getHours() >= (SMTP.sendEndHour || 24);
 // Render 무료 플랜은 15분 동안 접속이 없으면 서버를 재운다. 천천히 보내는 동안에는 9분마다 자기 주소를 불러 깨어 있게 한다.
 let keepAliveTimer = null, keepAliveUsers = 0;
 function startKeepAlive() {
@@ -759,7 +770,7 @@ async function runSmtpCampaign(cid, camp, doc) {
   const isTemporary = (e) => { const c = Number(e && e.responseCode); return c >= 400 && c < 500; };
 
   if (SMTP.paced) {
-    // ---- Gmail 스팸 방지 발송: 한 통씩, 30~60초 간격. 오늘 한도를 넘으면 남은 건은 다음 날로 예약 ----
+    // ---- Gmail 분산 발송: 한 통씩, 하루 상한을 종료 시각까지 고르게 나눈 간격. 한도·종료 시각을 넘으면 남은 건은 다음 날 아침으로 예약 ----
     const viaRelay = !!SMTP.relayUrl && typeof t.sendBatch === 'function';
     const sendOne = async (s) => {
       const mail = buildMail(s, viaRelay ? placeholder : null);
@@ -800,6 +811,7 @@ async function runSmtpCampaign(cid, camp, doc) {
           const cur = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(cid);
           if (!cur) { aborted = true; return 'stop'; }                         // 발송 내역을 지운 경우
           if (gmailSentToday(SMTP.provider) >= SMTP.dailyLimit) return 'limit';
+          if (pastSendEnd(SMTP)) return 'limit';                                // 종료 시각이 지났으면 오늘은 여기까지 → 다음 날 아침
           const row = db.prepare('SELECT status FROM sends WHERE id = ?').get(s.id);
           if (!row || row.status !== 'queued') return 'skip';                   // 그 사이 다른 곳에서 처리된 건
           let result = 'ok';
