@@ -77,7 +77,7 @@ function smtpConfig() {
     // ---- Gmail 분산 발송(기본 켜짐): 한 번에 한 통씩, 하루 상한을 종료 시각까지 고르게 나눈 간격(분 단위)으로 보낸다 ----
     // 스팸 분류를 줄이려고 몰아 보내지 않는다. GMAIL_SAFE_MODE=false 로 두면 예전처럼 중계 묶음 발송(빠름).
     // 한도를 넘거나 종료 시각이 지나면 남은 건은 다음 날 MAIL_SCHEDULE_HOUR시로 예약된다.
-    paced: provider === 'gmail' && String(getConfig('GMAIL_SAFE_MODE') || 'true').trim().toLowerCase() !== 'false',
+    paced: (provider === 'gmail' || provider === 'hiworks') && String(getConfig('GMAIL_SAFE_MODE') || 'true').trim().toLowerCase() !== 'false',
     ...pacedNumbers(),
     // 하이웍스 하루 상한 (관리 › API 관리의 SMTP_DAILY_LIMIT). Gmail은 GMAIL_DAILY_LIMIT
     ...(gmail ? {} : { dailyLimit: (() => { const v = Number(String(getConfig('SMTP_DAILY_LIMIT')).trim()); return Number.isFinite(v) && v >= 1 ? Math.min(5000, Math.floor(v)) : 300; })() }),
