@@ -210,8 +210,8 @@ async function saveSnapshot() {
   state.lastSavedAt = done.updated_at;
   state.lastSize = gz.length;
   // 오늘(한국 시간) 올린 스냅샷 횟수·용량 — 전송량 확인용
-  const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
-  if (state.uploadDay !== today) { state.uploadDay = today; state.savesToday = 0; state.uploadedTodayBytes = 0; }
+  const kstDay = today();
+  if (state.uploadDay !== kstDay) { state.uploadDay = kstDay; state.savesToday = 0; state.uploadedTodayBytes = 0; }
   state.savesToday += 1;
   state.uploadedTodayBytes += Math.ceil(gz.length * 4 / 3);          // base64로 올라간다
   lastSaveAt = Date.now();
