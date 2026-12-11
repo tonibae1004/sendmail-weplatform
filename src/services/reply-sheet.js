@@ -215,13 +215,13 @@ async function flushQueue({ retryFailed = false } = {}) {
         const now = toLocal();
         db.prepare(`UPDATE sheet_queue SET status = 'sent', sent_at = ?, error = '', attempts = attempts + 1 WHERE id IN (${ids.map(() => '?').join(',')})`).run(now, ...ids);
         result.sent += rows.length;
-        setSetting('REPLY_SHEET_LAST_RESULT', `정상 · ${now} ${rows.length}건 추가${data.appended != null ? ` (시트 ${data.appended}행)` : ''}`);
+        require('./persist').quiet(() => setSetting('REPLY_SHEET_LAST_RESULT', `정상 · ${now} ${rows.length}건 추가${data.appended != null ? ` (시트 ${data.appended}행)` : ''}`));
       } catch (e) {
         const msg = String(e.message || e).slice(0, 300);
         db.prepare(`UPDATE sheet_queue SET attempts = attempts + 1, error = ?, status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'queued' END WHERE id IN (${ids.map(() => '?').join(',')})`).run(msg, MAX_ATTEMPTS, ...ids);
         result.failed += rows.length;
         result.message = msg;
-        setSetting('REPLY_SHEET_LAST_RESULT', `실패 · ${toLocal()} ${msg}`);
+        require('./persist').quiet(() => setSetting('REPLY_SHEET_LAST_RESULT', `실패 · ${toLocal()} ${msg}`));
         break;                                            // 같은 원인으로 계속 실패할 것이므로 이번에는 멈춘다
       }
     }

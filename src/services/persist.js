@@ -19,8 +19,10 @@ const { DATA_DIR, UPLOAD_DIR, DB_FILE } = require('../paths');
 const CHUNK_CHARS = 600000;        // 조각 하나의 base64 길이
 const TICK_MS = 5000;              // 변경 확인 주기
 const QUIET_MS = 8000;             // 마지막 변경 뒤 이만큼 조용하면 저장
-const MAX_WAIT_MS = 120000;        // 변경이 계속 이어져도 이 시간 안에는 저장
-const MIN_GAP_MS = 60000;          // 저장과 저장 사이 최소 간격 (스냅샷은 DB 전체라, 자주 올리면 Render 전송량을 많이 쓴다)
+const MAX_WAIT_MS = 15 * 60000;    // 변경이 계속 이어져도 이 시간 안에는 저장
+// 저장과 저장 사이 최소 간격. 스냅샷은 DB 전체(약 2MB)라 자주 올리면 Render 무료 전송량(월 5GB)을 금방 쓴다
+// (2분마다면 하루 약 1.6GB). 10분이면 하루 종일 바뀌어도 하루 최대 약 330MB. 배포·종료 때는 SIGTERM에서 마지막 변경을 올린다.
+const MIN_GAP_MS = 10 * 60000;
 const HISTORY_DAYS = 14;           // 날짜별 사본 보관 일수
 
 const state = {
@@ -207,6 +209,11 @@ async function saveSnapshot() {
   const done = await putObject(k('db'), gz, { savedBy: 'auto', bootAt });
   state.lastSavedAt = done.updated_at;
   state.lastSize = gz.length;
+  // 오늘(한국 시간) 올린 스냅샷 횟수·용량 — 전송량 확인용
+  const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  if (state.uploadDay !== today) { state.uploadDay = today; state.savesToday = 0; state.uploadedTodayBytes = 0; }
+  state.savesToday += 1;
+  state.uploadedTodayBytes += Math.ceil(gz.length * 4 / 3);          // base64로 올라간다
   lastSaveAt = Date.now();
 
   // 날짜별 사본: 하루의 첫 저장 때 한 벌 더 올려 두고, 오래된 것은 지운다 (실수로 지운 데이터를 되찾는 용도)
@@ -305,6 +312,8 @@ function status() {
     snapshotSavedAt: state.snapshotSavedAt,
     lastSavedAt: state.lastSavedAt,
     lastSize: state.lastSize,
+    savesToday: state.savesToday || 0,
+    uploadedTodayMB: Math.round((state.uploadedTodayBytes || 0) / 104857.6) / 10,
     files: state.files,
     rssMb: state.rssMb || Math.round(process.memoryUsage().rss / 1048576),
     pending: state.pending,

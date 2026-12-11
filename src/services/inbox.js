@@ -318,7 +318,9 @@ async function fetchGmail(cfg, result) {
           if (m.uid > lastUid) lastUid = m.uid;
         }
       }
-      setSetting('GMAIL_IMAP_STATE', JSON.stringify({ user: cfg.user, uidValidity: validity, lastUid }));
+      // 바뀌었을 때만 쓴다 — 그대로인 값을 5분마다 다시 쓰면 DB가 바뀐 것으로 보고 스냅샷(DB 전체)을 매번 올려 Render 전송량을 다 쓴다
+      const nextState = JSON.stringify({ user: cfg.user, uidValidity: validity, lastUid });
+      if (getSetting('GMAIL_IMAP_STATE', '') !== nextState) setSetting('GMAIL_IMAP_STATE', nextState);
     } finally {
       lock.release();
     }
